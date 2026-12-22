@@ -30,18 +30,21 @@ public class ChatService {
     private final ChatSessionRepository sessionRepository;
     private final ChatMessageRepository messageRepository;
     private final GeminiService geminiService;
+    private final JobMatchingService jobMatchingService;
 
     public ChatService(
             UserRepository userRepository,
             CandidateProfileRepository profileRepository,
             ChatSessionRepository sessionRepository,
             ChatMessageRepository messageRepository,
-            GeminiService geminiService) {
+            GeminiService geminiService,
+            JobMatchingService jobMatchingService) {
         this.userRepository = userRepository;
         this.profileRepository = profileRepository;
         this.sessionRepository = sessionRepository;
         this.messageRepository = messageRepository;
         this.geminiService = geminiService;
+        this.jobMatchingService = jobMatchingService;
     }
 
     @Transactional
@@ -139,11 +142,19 @@ public class ChatService {
         } else if (isProfileComplete(profile) && isApplyIntent(userText)) {
             session.setStatus("AWAITING_APPLY_CONFIRM");
             botReply = "ta".equals(lang)
-                    ? "பரிந்துரைக்கப்பட்ட அனைத்து 5 வேலைகளுக்கும் விண்ணப்பிக்கலாமா? (Yes / No)"
-                    : "Apply to all 5 jobs? (Yes / No)";
+                    ? "பரிந்துரைக்கப்பட்ட வேலைகளுக்கு விண்ணப்பிக்கலாமா? (Yes / No)"
+                    : "Apply to the suggested jobs? (Yes / No)";
         } else {
+            boolean wasComplete = isProfileComplete(profile);
             ExtractedProfileDto extracted = geminiService.extractProfileKeywords(userText, currentStep);
-            mergeProfile(profile, extracted);
+            if (geminiService.isSkipIntent(userText)) {
+                if (STEP_SKILLS.equals(currentStep) && (extracted.getSkills() == null || extracted.getSkills().isBlank())) {
+                    extracted.setSkills("Any");
+                } else if (STEP_SALARY.equals(currentStep) && extracted.getExpectedSalary() == null) {
+                    extracted.setExpectedSalary(0);
+                }
+            }
+            boolean updated = mergeProfile(profile, extracted);
             profileRepository.save(profile);
 
             String nextStep = determineNextStep(profile);
@@ -151,12 +162,21 @@ public class ChatService {
 
             if (STEP_COMPLETED.equals(nextStep)) {
                 session.setStatus("READY_FOR_MATCH");
-                botReply = "ta".equals(lang)
-                        ? "நன்றி! உங்கள் விவரங்கள் சேமிக்கப்பட்டன. உங்களுக்கான சிறந்த 5 வேலைகளைக் கீழே காட்டுகிறேன்."
-                        : "Thanks! Your profile is ready. Here are the top 5 matching jobs for you.";
+                int matchCount = jobMatchingService.getTopSuggestedJobs(userEmail).size();
+                if (!updated && wasComplete) {
+                    botReply = buildCompletedPrompt(lang, matchCount);
+                } else {
+                    botReply = buildMatchSummaryReply(profile, lang, matchCount);
+                }
             } else {
                 session.setStatus("ACTIVE");
-                botReply = getQuestionForStep(nextStep, lang);
+                if (STEP_ROLE.equals(currentStep) && STEP_ROLE.equals(nextStep) && !updated) {
+                    botReply = "ta".equals(lang)
+                            ? "சரி! நீங்கள் எந்த வகையான வேலை தேடுகிறீர்கள்? (உதா: Driver, Flutter Developer, Data Entry)"
+                            : "Sure! What type of job are you looking for? (e.g., Driver, Flutter Developer, Data Entry)";
+                } else {
+                    botReply = getQuestionForStep(nextStep, lang);
+                }
             }
         }
 
@@ -167,26 +187,66 @@ public class ChatService {
         return buildResponse(session, profile, messages, botReply);
     }
 
-    private void mergeProfile(CandidateProfile profile, ExtractedProfileDto extracted) {
-        if (extracted == null) return;
+    private boolean mergeProfile(CandidateProfile profile, ExtractedProfileDto extracted) {
+        if (extracted == null) return false;
+        boolean changed = false;
         if (hasText(extracted.getRole())) {
             profile.setRole(extracted.getRole().trim());
+            changed = true;
         }
         if (hasText(extracted.getCity())) {
             profile.setCity(extracted.getCity().trim());
+            changed = true;
         }
         if (hasText(extracted.getSkills())) {
             profile.setSkills(extracted.getSkills().trim());
+            changed = true;
         }
         if (hasText(extracted.getExperience())) {
             profile.setExperience(extracted.getExperience().trim());
+            changed = true;
         }
         if (hasText(extracted.getShift())) {
             profile.setShift(extracted.getShift().trim());
+            changed = true;
         }
-        if (extracted.getExpectedSalary() != null && extracted.getExpectedSalary() > 0) {
+        if (extracted.getExpectedSalary() != null && extracted.getExpectedSalary() >= 0) {
             profile.setExpectedSalary(extracted.getExpectedSalary());
+            changed = true;
         }
+        return changed;
+    }
+
+    private String buildMatchSummaryReply(CandidateProfile profile, String lang, int matchCount) {
+        boolean ta = "ta".equals(lang);
+        String role = hasText(profile.getRole()) ? profile.getRole() : "matching";
+        String city = hasText(profile.getCity()) ? profile.getCity() : "your preferred location";
+        if (matchCount == 0) {
+            return ta
+                    ? String.format("%s நகரத்தில் %s வேலைகள் எதுவும் தற்போது கிடைக்கவில்லை. வேறு நகரம் அல்லது வேலைப் பதவியை மாற்றிச் சொல்லுங்கள் (உதா: 'Trichy' அல்லது 'Flutter Developer').", city, role)
+                    : String.format("I searched for %s jobs in %s, but no suitable matches were found in our database right now. You can update your location or role (e.g., 'Actually, I prefer Trichy instead').", role, city);
+        }
+        if (matchCount < 5) {
+            return ta
+                    ? String.format("நன்றி! உங்கள் தேவைகளுக்கு ஏற்ப %d பொருத்தமான வேலைகள் மட்டுமே கிடைத்துள்ளன. கீழே பாருங்கள்:", matchCount)
+                    : String.format("Great! I found %d suitable matching %s for %s in %s. Here are the matches:",
+                            matchCount, matchCount == 1 ? "job" : "jobs", role, city);
+        }
+        return ta
+                ? "நன்றி! உங்கள் விவரங்கள் சேமிக்கப்பட்டன. உங்களுக்கான சிறந்த 5 வேலைகளைக் கீழே காட்டுகிறேன்."
+                : String.format("Great! Let me show you the top 5 matching %s jobs in %s.", role, city);
+    }
+
+    private String buildCompletedPrompt(String lang, int matchCount) {
+        boolean ta = "ta".equals(lang);
+        if (matchCount == 0) {
+            return ta
+                    ? "தற்போது பொருத்தமான வேலைகள் இல்லை. நகரம் அல்லது வேலைப் பதவியை மாற்றலாம்."
+                    : "No matching jobs were found for your current preferences. Try updating your city or job role.";
+        }
+        return ta
+                ? String.format("உங்களுக்கான %d பொருத்தமான வேலைகள் கீழே உள்ளன. விண்ணப்பிக்க 'apply' என்று சொல்லுங்கள் அல்லது நகரம்/பதவியை மாற்றலாம்.", matchCount)
+                : String.format("Here are your %d matching jobs. Say 'apply' to apply, or tell me if you'd like to change your city or role.", matchCount);
     }
 
     private String determineNextStep(CandidateProfile p) {
@@ -226,8 +286,8 @@ public class ChatService {
                     ? "நீங்கள் எந்த நகரத்தில் வேலை செய்ய விரும்புகிறீர்கள்? (உதா: திருச்சி, தஞ்சாவூர்)"
                     : "Which city do you prefer to work in? (e.g., Trichy, Thanjavur)";
             case STEP_SKILLS -> ta
-                    ? "உங்களிடம் உள்ள முக்கிய திறன்கள் (Skills) என்ன?"
-                    : "What are your key skills?";
+                    ? "உங்களிடம் உள்ள முக்கிய திறன்கள் (Skills) என்ன? (வேண்டாம் என்றால் 'skip' என்று சொல்லுங்கள்)"
+                    : "What are your key skills? (or type 'skip' if you prefer)";
             case STEP_EXPERIENCE -> ta
                     ? "உங்களுக்கு எத்தனை ஆண்டுகள் பணி அனுபவம் உள்ளது? (Fresher என்றால் 'Fresher' என்று சொல்லுங்கள்)"
                     : "How much work experience do you have? (Say 'Fresher' if none)";
@@ -235,8 +295,8 @@ public class ChatService {
                     ? "நீங்கள் Full-time, Part-time அல்லது Internship எதை விரும்புகிறீர்கள்?"
                     : "Do you prefer full-time, part-time, or an internship?";
             case STEP_SALARY -> ta
-                    ? "மாதத்திற்கு எவ்வளவு சம்பளம் (Expected Salary) எதிர்பார்க்கிறீர்கள்?"
-                    : "What is your expected monthly salary (in INR)?";
+                    ? "மாதத்திற்கு எவ்வளவு சம்பளம் (Expected Salary) எதிர்பார்க்கிறீர்கள்? (வேண்டாம் என்றால் 'skip' என்று சொல்லுங்கள்)"
+                    : "What is your expected monthly salary in INR? (or type 'skip')";
             default -> ta
                     ? "உங்கள் விவரங்கள் சேமிக்கப்பட்டன."
                     : "Your profile details are saved.";

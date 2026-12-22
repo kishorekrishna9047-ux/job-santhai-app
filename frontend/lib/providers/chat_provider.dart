@@ -171,7 +171,7 @@ class ChatProvider extends ChangeNotifier {
       );
       _applyResponse(res);
 
-      if (_profileComplete && _suggestedJobs.isEmpty) {
+      if (_profileComplete) {
         _suggestedJobs = await _jobService.getSuggestedJobs();
       }
 
@@ -246,6 +246,35 @@ class ChatProvider extends ChangeNotifier {
     }
   }
 
+  /// Transcribes recorded audio via Whisper WITHOUT submitting to the AI Agent.
+  Future<String?> transcribeVoiceAudio({
+    required List<int> audioBytes,
+    required String filename,
+  }) async {
+    if (_isLoading) return null;
+
+    _isLoading = true;
+    _voiceStage = VoiceInteractionStage.analysing;
+    _error = null;
+    notifyListeners();
+
+    try {
+      final transcript = await _aiSearchService.transcribeVoiceAudio(
+        audioBytes: audioBytes,
+        filename: filename,
+        language: 'auto',
+      );
+      return transcript?.trim();
+    } catch (e) {
+      _error = ApiClient.extractErrorMessage(e);
+      return null;
+    } finally {
+      _isLoading = false;
+      _voiceStage = VoiceInteractionStage.idle;
+      notifyListeners();
+    }
+  }
+
   /// Automatically transcribes audio via Whisper and runs the AI Agent workflow.
   Future<AiSearchResult?> sendVoiceAudio({
     required List<int> audioBytes,
@@ -307,7 +336,10 @@ class ChatProvider extends ChangeNotifier {
       _pendingAiJobIds = [];
     }
 
-    if (res.jobs.isNotEmpty) {
+    if (res.toolUsed == 'search_jobs' || res.toolUsed == 'match_jobs') {
+      _suggestedJobs = res.jobs;
+      _profileComplete = res.jobs.isNotEmpty;
+    } else if (res.jobs.isNotEmpty) {
       _suggestedJobs = res.jobs;
       _profileComplete = true;
     }

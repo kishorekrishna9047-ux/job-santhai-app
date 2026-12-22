@@ -24,6 +24,7 @@ class _BotScreenState extends State<BotScreen> {
 
   bool _isRecording = false;
   bool _ttsOn = true;
+  bool _isSubmitting = false;
 
   @override
   void initState() {
@@ -88,31 +89,37 @@ class _BotScreenState extends State<BotScreen> {
     final trimmed = text.trim();
     if (trimmed.isEmpty) return;
     final chat = context.read<ChatProvider>();
-    if (chat.isLoading || _isRecording) return;
+    if (_isSubmitting || chat.isLoading || _isRecording) return;
 
+    _isSubmitting = true;
     _textController.clear();
     _scrollToBottom();
-    final botReply = await chat.sendMessage(trimmed);
-    _scrollToBottom();
-    if (mounted &&
-        chat.suggestedJobs.any((j) => j.alreadyApplied)) {
-      context.read<DashboardProvider>().loadDashboard();
-    }
-    if (botReply != null && mounted) {
-      final lastMsgLang = chat.messages.isNotEmpty
-          ? chat.messages.last.language
-          : chat.language;
-      await _speakWithStatus(chat, botReply, lastMsgLang);
+    try {
+      final botReply = await chat.sendMessage(trimmed);
+      _scrollToBottom();
+      if (mounted &&
+          chat.suggestedJobs.any((j) => j.alreadyApplied)) {
+        context.read<DashboardProvider>().loadDashboard();
+      }
+      if (botReply != null && mounted) {
+        final lastMsgLang = chat.messages.isNotEmpty
+            ? chat.messages.last.language
+            : chat.language;
+        await _speakWithStatus(chat, botReply, lastMsgLang);
+      }
+    } finally {
+      _isSubmitting = false;
     }
   }
 
-  /// Automatic voice workflow:
+  /// Voice-to-input-field workflow:
   /// Tap 1 -> start recording immediately (using headset mic if available)
-  /// Tap 2 -> stop recording -> Whisper -> NLP/Qwen -> AI Agent -> TTS reply
+  /// Tap 2 -> stop recording -> Whisper transcription -> show in input field for review/editing.
+  /// Never automatically submits; user clicks Send when ready.
   Future<void> _toggleMic() async {
     final chat = context.read<ChatProvider>();
     final ta = chat.language == 'ta';
-    if (chat.isLoading) return;
+    if (chat.isLoading || _isSubmitting) return;
 
     if (!_isRecording) {
       final err = await _voiceService.startRecording();
@@ -130,7 +137,7 @@ class _BotScreenState extends State<BotScreen> {
       return;
     }
 
-    // Second tap: stop recording and automatically process via Whisper + AI Agent
+    // Second tap: stop recording and transcribe via Whisper into the input field
     setState(() => _isRecording = false);
     chat.setVoiceStage(VoiceInteractionStage.analysing);
 
@@ -151,19 +158,31 @@ class _BotScreenState extends State<BotScreen> {
       return;
     }
 
-    final result = await chat.sendVoiceAudio(
+    final transcript = await chat.transcribeVoiceAudio(
       audioBytes: audio.bytes,
       filename: audio.filename,
     );
-    _scrollToBottom();
-    if (result != null && mounted) {
-      if (result.appliedJobIds.isNotEmpty) {
-        context.read<DashboardProvider>().loadDashboard();
-      }
-      final speakLang =
-          result.language.toLowerCase() == 'tamil' ? 'ta' : 'en';
-      await _speakWithStatus(chat, result.reply, speakLang);
+    if (!mounted) return;
+
+    if (transcript == null || transcript.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            ta
+                ? 'பேச்சு அடையாளம் காணப்படவில்லை. மீண்டும் முயற்சிக்கவும்.'
+                : 'Could not recognize speech. Please try again.',
+          ),
+        ),
+      );
+      return;
     }
+
+    final existing = _textController.text.trim();
+    final combined = existing.isEmpty ? transcript : '$existing $transcript';
+    _textController.value = TextEditingValue(
+      text: combined,
+      selection: TextSelection.collapsed(offset: combined.length),
+    );
   }
 
   Future<void> _showMicPicker() async {
@@ -529,8 +548,10 @@ class _SuggestedJobsInChat extends StatelessWidget {
         children: [
           Text(
             ta
-                ? 'உங்களுக்கான சிறந்த 5 வேலைகள்'
-                : 'Top 5 Suggested Jobs For You',
+                ? 'உங்களுக்கான ${jobs.length} பொருத்தமான வேலைகள்'
+                : (jobs.length == 5
+                    ? 'Top 5 Suggested Jobs For You'
+                    : '${jobs.length} Suggested ${jobs.length == 1 ? 'Job' : 'Jobs'} For You'),
             style: Theme.of(context).textTheme.titleMedium?.copyWith(
                   fontWeight: FontWeight.bold,
                   color: Colors.teal.shade900,
@@ -804,7 +825,7 @@ class _InputBar extends StatelessWidget {
               ),
               child: IconButton(
                 tooltip: isRecording
-                    ? (ta ? 'நிறுத்தி அனுப்பவும்' : 'Stop recording & send')
+                    ? (ta ? 'பதிவை நிறுத்தவும்' : 'Stop recording')
                     : (ta ? 'பேச அழுத்தவும்' : 'Tap to speak (EN / தமிழ்)'),
                 icon: Icon(
                   isRecording ? Icons.stop_rounded : Icons.mic,

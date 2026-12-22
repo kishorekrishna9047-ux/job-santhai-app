@@ -121,10 +121,28 @@ public class GeminiService {
                 }
 
                 Rules:
-                - Translate Tamil/Tanglish values into clean English keywords where appropriate (e.g., "திருச்சி" -> "Trichy", "முழு நேரம்" -> "full-time", "பகுதி நேரம்" -> "part-time").
+                - If the user only says a greeting or generic request like "I need a job", "looking for a job", "வேலை வேண்டும்", or "job venum" WITHOUT naming a specific job role, set "role": null.
+                - If the user updates a previously mentioned field (e.g., "Actually, I prefer Chennai instead" or "change role to driver"), extract that updated field even if it does not match the current question step.
+                - If the user skips an optional question (e.g., "skip", "any", "no preference", "பரவாயில்லை"), set "skills": "Any" (when on SKILLS) or "expected_salary": 0 (when on EXPECTED_SALARY).
+                - Translate Tamil/Tanglish values into clean English keywords where appropriate (e.g., "திருச்சி" -> "Trichy", "சென்னை" -> "Chennai", "முழு நேரம்" -> "full-time", "பகுதி நேரம்" -> "part-time", "புதியவர்" -> "Fresher").
                 - If a salary is like "15k" or "15000", output 15000.
                 - Only fill fields clearly present in the message (or directly answering the current step). Use null for anything not mentioned.
                 """.formatted(currentStep, userMessage.replace("\"", "\\\""));
+    }
+
+    public boolean isSkipIntent(String message) {
+        if (message == null) return false;
+        String lower = message.trim().toLowerCase();
+        return lower.equals("skip")
+                || lower.equals("skip pannu")
+                || lower.equals("anything")
+                || lower.equals("any")
+                || lower.equals("no preference")
+                || lower.equals("none")
+                || lower.equals("dont know")
+                || lower.equals("don't know")
+                || lower.contains("பரவாயில்லை")
+                || lower.contains("தெரியாது");
     }
 
     private ExtractedProfileDto fallbackExtract(String message, String currentStep) {
@@ -132,52 +150,192 @@ public class GeminiService {
         String trimmed = message == null ? "" : message.trim();
         if (trimmed.isEmpty()) return dto;
 
-        switch (currentStep == null ? "" : currentStep.toUpperCase()) {
-            case "ROLE" -> dto.setRole(trimmed);
-            case "CITY" -> dto.setCity(normalizeCity(trimmed));
-            case "SKILLS" -> dto.setSkills(trimmed);
-            case "EXPERIENCE" -> dto.setExperience(trimmed);
-            case "SHIFT" -> dto.setShift(normalizeShift(trimmed));
+        String step = currentStep == null ? "" : currentStep.toUpperCase();
+
+        if (isSkipIntent(trimmed)) {
+            if ("SKILLS".equals(step)) dto.setSkills("Any");
+            if ("EXPECTED_SALARY".equals(step)) dto.setExpectedSalary(0);
+            return dto;
+        }
+
+        // Cross-step / explicit update detection so users can change city, shift, role, etc. at any time
+        String detectedCity = detectCity(trimmed);
+        if (detectedCity != null && (!"ROLE".equals(step) || isUpdatePhrase(trimmed))) {
+            dto.setCity(detectedCity);
+        }
+
+        String detectedShift = detectShift(trimmed);
+        if (detectedShift != null && (!"ROLE".equals(step) || isUpdatePhrase(trimmed))) {
+            dto.setShift(detectedShift);
+        }
+
+        String detectedExp = detectExperience(trimmed);
+        if (detectedExp != null && (!"ROLE".equals(step) || isUpdatePhrase(trimmed))) {
+            dto.setExperience(detectedExp);
+        }
+
+        if (isRoleChangePhrase(trimmed)) {
+            String updatedRole = cleanRolePhrase(trimmed);
+            if (updatedRole != null) {
+                dto.setRole(updatedRole);
+            }
+        }
+
+        switch (step) {
+            case "ROLE" -> {
+                if (!isGenericJobRequest(trimmed)) {
+                    String role = cleanRolePhrase(trimmed);
+                    if (role != null) {
+                        dto.setRole(role);
+                    }
+                }
+            }
+            case "CITY" -> {
+                if (dto.getCity() == null) {
+                    dto.setCity(normalizeCity(trimmed));
+                }
+            }
+            case "SKILLS" -> {
+                if (dto.getCity() == null && dto.getShift() == null && dto.getRole() == null) {
+                    dto.setSkills(trimmed);
+                }
+            }
+            case "EXPERIENCE" -> {
+                if (dto.getExperience() == null) {
+                    dto.setExperience(normalizeExperience(trimmed));
+                }
+            }
+            case "SHIFT" -> {
+                if (dto.getShift() == null) {
+                    dto.setShift(normalizeShift(trimmed));
+                }
+            }
             case "EXPECTED_SALARY" -> dto.setExpectedSalary(parseSalary(trimmed));
             default -> {
-                // No-op for non-profile steps
+                // COMPLETED or non-profile steps: cross-step updates already extracted above
             }
         }
         return dto;
     }
 
-    private String normalizeCity(String input) {
-        String lower = input.toLowerCase();
-        if (lower.contains("திருச்சி") || lower.contains("trichy") || lower.contains("tiruchirappalli")) {
-            return "Trichy";
-        }
-        if (lower.contains("தஞ்சாவூர்") || lower.contains("thanjavur")) {
-            return "Thanjavur";
-        }
-        if (lower.contains("கரூர்") || lower.contains("karur")) {
-            return "Karur";
-        }
-        if (lower.contains("புதுக்கோட்டை") || lower.contains("pudukkottai")) {
-            return "Pudukkottai";
-        }
-        if (lower.contains("மதுரை") || lower.contains("madurai")) {
-            return "Madurai";
-        }
-        return input;
+    private boolean isGenericJobRequest(String input) {
+        String lower = input.toLowerCase()
+                .replaceAll("[.!?,]", " ")
+                .replaceAll("\\s+", " ")
+                .trim();
+        return lower.equals("hi")
+                || lower.equals("hello")
+                || lower.equals("hey")
+                || lower.equals("vanakkam")
+                || lower.equals("வணக்கம்")
+                || lower.equals("i need a job")
+                || lower.equals("need a job")
+                || lower.equals("i want a job")
+                || lower.equals("want a job")
+                || lower.equals("looking for a job")
+                || lower.equals("looking for job")
+                || lower.equals("job")
+                || lower.equals("jobs")
+                || lower.equals("job please")
+                || lower.equals("find me a job")
+                || lower.equals("job venum")
+                || lower.equals("velai venum")
+                || lower.equals("enaku velai venum")
+                || lower.equals("enakku velai venum")
+                || lower.contains("வேலை வேண்டும்")
+                || lower.contains("வேலை தேடுகிறேன்");
     }
 
-    private String normalizeShift(String input) {
+    private boolean isUpdatePhrase(String input) {
         String lower = input.toLowerCase();
-        if (lower.contains("part") || lower.contains("பகுதி")) {
+        return lower.contains("instead")
+                || lower.contains("actually")
+                || lower.contains("change")
+                || lower.contains("prefer")
+                || lower.contains("update")
+                || lower.contains("maathu")
+                || lower.contains("மாற்று");
+    }
+
+    private boolean isRoleChangePhrase(String input) {
+        String lower = input.toLowerCase();
+        return (lower.contains("change role")
+                || lower.contains("role to")
+                || lower.contains("instead")
+                || lower.contains("actually"))
+                && (lower.contains("job") || lower.contains("role") || lower.contains("developer")
+                || lower.contains("driver") || lower.contains("intern") || lower.contains("tester")
+                || lower.contains("designer") || lower.contains("accountant") || lower.contains("sales"));
+    }
+
+    private String cleanRolePhrase(String input) {
+        String cleaned = input
+                .replaceAll("(?i)\\b(actually|i prefer|i want|i need|looking for|change role to|role to|instead|a|an|the|job|jobs|role|position|please|venum|வேலை|வேண்டும்)\\b", " ")
+                .replaceAll("[.!?,]", " ")
+                .replaceAll("\\s+", " ")
+                .trim();
+        return cleaned.isEmpty() ? null : cleaned;
+    }
+
+    private String detectCity(String input) {
+        String lower = input.toLowerCase();
+        if (lower.contains("திருச்சி") || lower.contains("trichy") || lower.contains("tiruchirappalli")) return "Trichy";
+        if (lower.contains("தஞ்சாவூர்") || lower.contains("thanjavur")) return "Thanjavur";
+        if (lower.contains("கரூர்") || lower.contains("karur")) return "Karur";
+        if (lower.contains("புதுக்கோட்டை") || lower.contains("pudukkottai")) return "Pudukkottai";
+        if (lower.contains("மதுரை") || lower.contains("madurai")) return "Madurai";
+        if (lower.contains("சென்னை") || lower.contains("chennai")) return "Chennai";
+        if (lower.contains("கோயம்புத்தூர்") || lower.contains("coimbatore")) return "Coimbatore";
+        if (lower.contains("சேலம்") || lower.contains("salem")) return "Salem";
+        if (lower.contains("ஈரோடு") || lower.contains("erode")) return "Erode";
+        if (lower.contains("திருநெல்வேலி") || lower.contains("tirunelveli")) return "Tirunelveli";
+        return null;
+    }
+
+    private String normalizeCity(String input) {
+        String detected = detectCity(input);
+        if (detected != null) return detected;
+        String cleaned = input
+                .replaceAll("(?i)\\b(actually|i prefer|in|at|location|city|instead|venum)\\b", " ")
+                .replaceAll("[.!?,]", " ")
+                .replaceAll("\\s+", " ")
+                .trim();
+        return cleaned.isEmpty() ? input.trim() : cleaned;
+    }
+
+    private String detectShift(String input) {
+        String lower = input.toLowerCase();
+        if (lower.contains("part-time") || lower.contains("part time") || lower.contains("பகுதி")) {
             return "part-time";
         }
         if (lower.contains("intern") || lower.contains("பயிற்சி")) {
             return "internship";
         }
-        if (lower.contains("full") || lower.contains("முழு")) {
+        if (lower.contains("full-time") || lower.contains("full time") || lower.contains("முழு")) {
             return "full-time";
         }
-        return input.trim();
+        return null;
+    }
+
+    private String normalizeShift(String input) {
+        String detected = detectShift(input);
+        return detected != null ? detected : input.trim();
+    }
+
+    private String detectExperience(String input) {
+        String lower = input.toLowerCase();
+        if (lower.contains("fresher") || lower.contains("no experience") || lower.contains("புதியவர்") || lower.contains("அனுபவம் இல்லை")) {
+            return "Fresher";
+        }
+        if (lower.matches(".*\\d+\\s*(year|years|yr|yrs|ஆண்டு|வருடம்).*")) {
+            return input.trim();
+        }
+        return null;
+    }
+
+    private String normalizeExperience(String input) {
+        String detected = detectExperience(input);
+        return detected != null ? detected : input.trim();
     }
 
     private Integer parseSalary(String input) {

@@ -96,6 +96,20 @@ class AiSearchService {
     );
   }
 
+  Future<String?> transcribeVoiceAudio({
+    required List<int> audioBytes,
+    required String filename,
+    String language = 'auto',
+  }) async {
+    final formData = FormData.fromMap({
+      'file': MultipartFile.fromBytes(audioBytes, filename: filename),
+      'language': language,
+    });
+    final res = await _dio.post('/api/ai/voice/transcribe', data: formData);
+    final data = res.data as Map<String, dynamic>;
+    return data['transcript'] as String?;
+  }
+
   Future<AiSearchResult> searchWithVoiceAudio({
     required List<int> audioBytes,
     required String filename,

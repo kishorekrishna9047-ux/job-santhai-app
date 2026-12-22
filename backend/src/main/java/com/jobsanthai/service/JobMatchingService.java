@@ -46,6 +46,7 @@ public class JobMatchingService {
 
         return jobRepository.findAll().stream()
                 .map(job -> toSuggestedDto(job, profile, appliedJobIds.contains(job.getId())))
+                .filter(dto -> isRelevantMatch(dto, profile))
                 .sorted(Comparator.comparingInt(SuggestedJobDto::getMatchScore).reversed()
                         .thenComparing(SuggestedJobDto::getId))
                 .limit(5)
@@ -53,34 +54,54 @@ public class JobMatchingService {
     }
 
     public int calculateScore(Job job, CandidateProfile profile) {
+        int roleScore = scoreRole(profile.getRole(), job.getTitle(), job.getRoleKeywords(), job.getDescription());
         int skillsScore = scoreSkills(profile.getSkills(), job.getRequiredSkills());
-        int roleScore = scoreRole(profile.getRole(), job.getTitle(), job.getRoleKeywords());
         int locationScore = scoreLocation(profile.getCity(), job.getCity());
-        int shiftScore = scoreShift(profile.getShift(), job.getShift());
+        int experienceScore = scoreExperience(profile.getExperience(), job.getMinExperience());
+        int shiftScore = scoreShift(profile.getShift(), job.getShift(), job.getJobType());
         int salaryScore = scoreSalary(profile.getExpectedSalary(), job.getSalaryMin(), job.getSalaryMax());
-        return skillsScore + roleScore + locationScore + shiftScore + salaryScore;
+        return roleScore + skillsScore + locationScore + experienceScore + shiftScore + salaryScore;
+    }
+
+    private boolean isRelevantMatch(SuggestedJobDto dto, CandidateProfile profile) {
+        if (dto.getMatchScore() < 20) {
+            return false;
+        }
+        boolean hasRoleOrSkillsOrCity = !isBlank(profile.getRole())
+                || (!isBlank(profile.getSkills()) && !isSkippedValue(profile.getSkills()))
+                || !isBlank(profile.getCity());
+        if (!hasRoleOrSkillsOrCity) {
+            return true;
+        }
+        return dto.getMatchReason() != null && !dto.getMatchReason().isBlank();
     }
 
     private int scoreSkills(String candidateSkills, String jobSkills) {
-        if (isBlank(candidateSkills) || isBlank(jobSkills)) return 0;
+        if (isBlank(candidateSkills) || isSkippedValue(candidateSkills) || isBlank(jobSkills)) return 0;
         Set<String> candTokens = tokenize(candidateSkills);
         Set<String> jobTokens = tokenize(jobSkills);
-        if (jobTokens.isEmpty()) return 0;
+        if (jobTokens.isEmpty() || candTokens.isEmpty()) return 0;
 
         long matches = jobTokens.stream()
                 .filter(jt -> candTokens.stream().anyMatch(ct -> ct.contains(jt) || jt.contains(ct)))
                 .count();
-        return (int) Math.min(30, Math.round((matches * 30.0) / jobTokens.size()));
+        return (int) Math.min(25, Math.round((matches * 25.0) / jobTokens.size()));
     }
 
-    private int scoreRole(String candidateRole, String jobTitle, String roleKeywords) {
+    private int scoreRole(String candidateRole, String jobTitle, String roleKeywords, String description) {
         if (isBlank(candidateRole)) return 0;
-        Set<String> candTokens = tokenize(candidateRole);
-        String combined = ((jobTitle == null ? "" : jobTitle) + " " + (roleKeywords == null ? "" : roleKeywords)).toLowerCase();
+        Set<String> candTokens = tokenize(candidateRole).stream()
+                .filter(t -> !Set.of("job", "jobs", "work", "role", "position", "want", "need").contains(t))
+                .collect(Collectors.toSet());
+        if (candTokens.isEmpty()) return 0;
+
+        String combined = ((jobTitle == null ? "" : jobTitle) + " "
+                + (roleKeywords == null ? "" : roleKeywords) + " "
+                + (description == null ? "" : description)).toLowerCase();
 
         long matches = candTokens.stream().filter(combined::contains).count();
         if (matches == 0) return 0;
-        return (int) Math.min(20, Math.round((matches * 20.0) / candTokens.size()));
+        return (int) Math.min(30, Math.round((matches * 30.0) / candTokens.size()));
     }
 
     private int scoreLocation(String candidateCity, String jobCity) {
@@ -93,23 +114,41 @@ public class JobMatchingService {
         return 0;
     }
 
-    private int scoreShift(String candidateShift, String jobShift) {
-        if (isBlank(candidateShift) || isBlank(jobShift)) return 0;
+    private int scoreExperience(String candidateExp, String jobMinExp) {
+        if (isBlank(candidateExp) || isBlank(jobMinExp)) return 0;
+        String c = candidateExp.trim().toLowerCase();
+        String j = jobMinExp.trim().toLowerCase();
+        if (c.contains("fresher") && (j.contains("fresher") || j.contains("0"))) {
+            return 10;
+        }
+        if (c.equals(j) || j.contains(c) || c.contains(j)) {
+            return 10;
+        }
+        if (!c.contains("fresher") && j.contains("fresher")) {
+            return 8;
+        }
+        return 0;
+    }
+
+    private int scoreShift(String candidateShift, String jobShift, String jobType) {
+        if (isBlank(candidateShift)) return 0;
         String c = candidateShift.trim().toLowerCase();
-        String j = jobShift.trim().toLowerCase();
-        if (c.equals(j) || c.contains(j) || j.contains(c)) {
-            return 15;
+        String jShift = jobShift == null ? "" : jobShift.trim().toLowerCase();
+        String jType = jobType == null ? "" : jobType.trim().toLowerCase();
+        if ((!jShift.isEmpty() && (c.equals(jShift) || c.contains(jShift) || jShift.contains(c)))
+                || (!jType.isEmpty() && (c.equals(jType) || c.contains(jType) || jType.contains(c)))) {
+            return 10;
         }
         return 0;
     }
 
     private int scoreSalary(Integer expectedSalary, Integer salaryMin, Integer salaryMax) {
-        if (expectedSalary == null || salaryMax == null) return 0;
+        if (expectedSalary == null || expectedSalary <= 0 || salaryMax == null) return 0;
         if (expectedSalary <= salaryMax) {
-            return 15;
+            return 5;
         }
         if (expectedSalary <= salaryMax * 1.2) {
-            return 8;
+            return 3;
         }
         return 0;
     }
@@ -134,9 +173,47 @@ public class JobMatchingService {
         dto.setSalaryMax(job.getSalaryMax());
         dto.setJobType(job.getJobType());
         dto.setDescription(job.getDescription());
-        dto.setMatchScore(calculateScore(job, profile));
+
+        int roleScore = scoreRole(profile.getRole(), job.getTitle(), job.getRoleKeywords(), job.getDescription());
+        int skillsScore = scoreSkills(profile.getSkills(), job.getRequiredSkills());
+        int locationScore = scoreLocation(profile.getCity(), job.getCity());
+        int experienceScore = scoreExperience(profile.getExperience(), job.getMinExperience());
+        int shiftScore = scoreShift(profile.getShift(), job.getShift(), job.getJobType());
+        int salaryScore = scoreSalary(profile.getExpectedSalary(), job.getSalaryMin(), job.getSalaryMax());
+
+        dto.setMatchScore(roleScore + skillsScore + locationScore + experienceScore + shiftScore + salaryScore);
+        dto.setMatchReason(buildMatchReason(job, profile, roleScore, skillsScore, locationScore, experienceScore, shiftScore, salaryScore));
         dto.setAlreadyApplied(alreadyApplied);
         return dto;
+    }
+
+    private String buildMatchReason(
+            Job job,
+            CandidateProfile profile,
+            int roleScore,
+            int skillsScore,
+            int locationScore,
+            int experienceScore,
+            int shiftScore,
+            int salaryScore) {
+        List<String> reasons = new ArrayList<>();
+        if (roleScore > 0) reasons.add("role (" + profile.getRole() + ")");
+        if (locationScore > 0) reasons.add("location (" + job.getCity() + ")");
+        if (skillsScore > 0) reasons.add("skills (" + job.getRequiredSkills() + ")");
+        if (experienceScore > 0) reasons.add("experience (" + job.getMinExperience() + ")");
+        if (shiftScore > 0) reasons.add("job type (" + job.getShift() + ")");
+        if (salaryScore > 0 && job.getSalaryMax() != null) {
+            reasons.add("salary (up to ₹" + job.getSalaryMax() + ")");
+        }
+        if (reasons.isEmpty()) {
+            return "";
+        }
+        return "Matches " + String.join(", ", reasons);
+    }
+
+    private boolean isSkippedValue(String s) {
+        String lower = s.trim().toLowerCase();
+        return lower.equals("any") || lower.equals("skipped");
     }
 
     private boolean isBlank(String s) {

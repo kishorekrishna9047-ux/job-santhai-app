@@ -13,6 +13,7 @@ public class SuggestedJobDto {
     private String jobType;
     private String description;
     private int matchScore;
+    private String matchReason;
     private boolean alreadyApplied;
 
     public Long getId() { return id; }
@@ -50,6 +51,9 @@ public class SuggestedJobDto {
 
     public int getMatchScore() { return matchScore; }
     public void setMatchScore(int matchScore) { this.matchScore = matchScore; }
+
+    public String getMatchReason() { return matchReason; }
+    public void setMatchReason(String matchReason) { this.matchReason = matchReason; }
 
     public boolean isAlreadyApplied() { return alreadyApplied; }
     public void setAlreadyApplied(boolean alreadyApplied) { this.alreadyApplied = alreadyApplied; }
