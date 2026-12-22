@@ -1,0 +1,313 @@
+package com.jobsanthai.service;
+
+import com.jobsanthai.dto.*;
+import com.jobsanthai.entity.CandidateProfile;
+import com.jobsanthai.entity.ChatMessage;
+import com.jobsanthai.entity.ChatSession;
+import com.jobsanthai.entity.User;
+import com.jobsanthai.repository.CandidateProfileRepository;
+import com.jobsanthai.repository.ChatMessageRepository;
+import com.jobsanthai.repository.ChatSessionRepository;
+import com.jobsanthai.repository.UserRepository;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.util.List;
+
+@Service
+public class ChatService {
+
+    public static final String STEP_ROLE = "ROLE";
+    public static final String STEP_CITY = "CITY";
+    public static final String STEP_SKILLS = "SKILLS";
+    public static final String STEP_EXPERIENCE = "EXPERIENCE";
+    public static final String STEP_SHIFT = "SHIFT";
+    public static final String STEP_SALARY = "EXPECTED_SALARY";
+    public static final String STEP_COMPLETED = "COMPLETED";
+
+    private final UserRepository userRepository;
+    private final CandidateProfileRepository profileRepository;
+    private final ChatSessionRepository sessionRepository;
+    private final ChatMessageRepository messageRepository;
+    private final GeminiService geminiService;
+
+    public ChatService(
+            UserRepository userRepository,
+            CandidateProfileRepository profileRepository,
+            ChatSessionRepository sessionRepository,
+            ChatMessageRepository messageRepository,
+            GeminiService geminiService) {
+        this.userRepository = userRepository;
+        this.profileRepository = profileRepository;
+        this.sessionRepository = sessionRepository;
+        this.messageRepository = messageRepository;
+        this.geminiService = geminiService;
+    }
+
+    @Transactional
+    public ChatResponse startChat(String userEmail, String requestedLang) {
+        User user = getUserByEmail(userEmail);
+        String lang = normalizeLang(requestedLang != null ? requestedLang : user.getPreferredLanguage());
+
+        CandidateProfile profile = profileRepository.findByUserId(user.getId())
+                .orElseGet(() -> {
+                    CandidateProfile p = new CandidateProfile();
+                    p.setUser(user);
+                    return profileRepository.save(p);
+                });
+
+        ChatSession session = sessionRepository.findTopByUserIdOrderByCreatedAtDesc(user.getId())
+                .orElse(null);
+
+        if (session == null) {
+            session = new ChatSession();
+            session.setUser(user);
+            session.setLanguage(lang);
+            String firstStep = determineNextStep(profile);
+            session.setCurrentStep(firstStep);
+            session.setStatus(STEP_COMPLETED.equals(firstStep) ? "READY_FOR_MATCH" : "ACTIVE");
+            session = sessionRepository.save(session);
+
+            String greeting = buildGreetingAndQuestion(user.getName(), firstStep, lang);
+            saveMessage(session, "BOT", greeting, lang);
+        } else {
+            session.setLanguage(lang);
+            sessionRepository.save(session);
+        }
+
+        List<ChatMessage> messages = messageRepository.findBySessionIdOrderByCreatedAtAscIdAsc(session.getId());
+        String lastBotReply = messages.stream()
+                .filter(m -> "BOT".equals(m.getSender()))
+                .reduce((first, second) -> second)
+                .map(ChatMessage::getMessageText)
+                .orElse("");
+
+        return buildResponse(session, profile, messages, lastBotReply);
+    }
+
+    @Transactional
+    public ChatResponse processMessage(String userEmail, ChatMessageRequest request) {
+        User user = getUserByEmail(userEmail);
+        String lang = normalizeLang(request.getLanguage());
+
+        ChatSession session;
+        if (request.getSessionId() != null) {
+            session = sessionRepository.findById(request.getSessionId())
+                    .filter(s -> s.getUser().getId().equals(user.getId()))
+                    .orElseThrow(() -> new IllegalArgumentException("Chat session not found"));
+        } else {
+            session = sessionRepository.findTopByUserIdOrderByCreatedAtDesc(user.getId())
+                    .orElseGet(() -> {
+                        ChatSession s = new ChatSession();
+                        s.setUser(user);
+                        s.setLanguage(lang);
+                        s.setCurrentStep(STEP_ROLE);
+                        return sessionRepository.save(s);
+                    });
+        }
+
+        session.setLanguage(lang);
+        CandidateProfile profile = profileRepository.findByUserId(user.getId())
+                .orElseGet(() -> {
+                    CandidateProfile p = new CandidateProfile();
+                    p.setUser(user);
+                    return profileRepository.save(p);
+                });
+
+        String userText = request.getMessage().trim();
+        saveMessage(session, "USER", userText, lang);
+
+        String botReply;
+        String currentStep = session.getCurrentStep();
+
+        if ("AWAITING_APPLY_CONFIRM".equals(session.getStatus())) {
+            if (isAffirmative(userText)) {
+                session.setStatus("APPLY_CONFIRMED");
+                botReply = "ta".equals(lang)
+                        ? "சரி! பரிந்துரைக்கப்பட்ட அனைத்து வேலைகளுக்கும் விண்ணப்பிக்கிறேன்..."
+                        : "Great! Applying to all suggested jobs now...";
+            } else if (isNegative(userText)) {
+                session.setStatus("READY_FOR_MATCH");
+                botReply = "ta".equals(lang)
+                        ? "சரி, இப்போது விண்ணப்பிக்கவில்லை. தயாராக இருக்கும்போது 'apply' என்று சொல்லுங்கள்."
+                        : "Okay, I won't apply right now. Say 'apply' whenever you are ready.";
+            } else {
+                botReply = "ta".equals(lang)
+                        ? "அனைத்து 5 வேலைகளுக்கும் விண்ணப்பிக்கலாமா? 'Yes' அல்லது 'ஆம்' என்று சொல்லுங்கள்."
+                        : "Apply to all 5 jobs? Please reply Yes or No.";
+            }
+        } else if (isProfileComplete(profile) && isApplyIntent(userText)) {
+            session.setStatus("AWAITING_APPLY_CONFIRM");
+            botReply = "ta".equals(lang)
+                    ? "பரிந்துரைக்கப்பட்ட அனைத்து 5 வேலைகளுக்கும் விண்ணப்பிக்கலாமா? (Yes / No)"
+                    : "Apply to all 5 jobs? (Yes / No)";
+        } else {
+            ExtractedProfileDto extracted = geminiService.extractProfileKeywords(userText, currentStep);
+            mergeProfile(profile, extracted);
+            profileRepository.save(profile);
+
+            String nextStep = determineNextStep(profile);
+            session.setCurrentStep(nextStep);
+
+            if (STEP_COMPLETED.equals(nextStep)) {
+                session.setStatus("READY_FOR_MATCH");
+                botReply = "ta".equals(lang)
+                        ? "நன்றி! உங்கள் விவரங்கள் சேமிக்கப்பட்டன. உங்களுக்கான சிறந்த 5 வேலைகளைக் கீழே காட்டுகிறேன்."
+                        : "Thanks! Your profile is ready. Here are the top 5 matching jobs for you.";
+            } else {
+                session.setStatus("ACTIVE");
+                botReply = getQuestionForStep(nextStep, lang);
+            }
+        }
+
+        sessionRepository.save(session);
+        saveMessage(session, "BOT", botReply, lang);
+
+        List<ChatMessage> messages = messageRepository.findBySessionIdOrderByCreatedAtAscIdAsc(session.getId());
+        return buildResponse(session, profile, messages, botReply);
+    }
+
+    private void mergeProfile(CandidateProfile profile, ExtractedProfileDto extracted) {
+        if (extracted == null) return;
+        if (hasText(extracted.getRole())) {
+            profile.setRole(extracted.getRole().trim());
+        }
+        if (hasText(extracted.getCity())) {
+            profile.setCity(extracted.getCity().trim());
+        }
+        if (hasText(extracted.getSkills())) {
+            profile.setSkills(extracted.getSkills().trim());
+        }
+        if (hasText(extracted.getExperience())) {
+            profile.setExperience(extracted.getExperience().trim());
+        }
+        if (hasText(extracted.getShift())) {
+            profile.setShift(extracted.getShift().trim());
+        }
+        if (extracted.getExpectedSalary() != null && extracted.getExpectedSalary() > 0) {
+            profile.setExpectedSalary(extracted.getExpectedSalary());
+        }
+    }
+
+    private String determineNextStep(CandidateProfile p) {
+        if (!hasText(p.getRole())) return STEP_ROLE;
+        if (!hasText(p.getCity())) return STEP_CITY;
+        if (!hasText(p.getSkills())) return STEP_SKILLS;
+        if (!hasText(p.getExperience())) return STEP_EXPERIENCE;
+        if (!hasText(p.getShift())) return STEP_SHIFT;
+        if (p.getExpectedSalary() == null) return STEP_SALARY;
+        return STEP_COMPLETED;
+    }
+
+    private boolean isProfileComplete(CandidateProfile p) {
+        return STEP_COMPLETED.equals(determineNextStep(p));
+    }
+
+    private String buildGreetingAndQuestion(String name, String step, String lang) {
+        String question = STEP_COMPLETED.equals(step)
+                ? ("ta".equals(lang)
+                    ? "உங்கள் விவரங்கள் தயாராக உள்ளன. உங்களுக்கான சிறந்த 5 வேலைகளைப் பாருங்கள்!"
+                    : "Your profile is already complete. Let me show your top 5 matching jobs!")
+                : getQuestionForStep(step, lang);
+
+        if ("ta".equals(lang)) {
+            return "வணக்கம் " + name + "! நான் JobSanthai உதவியாளர். " + question;
+        }
+        return "Hello " + name + "! I am your JobSanthai assistant. " + question;
+    }
+
+    private String getQuestionForStep(String step, String lang) {
+        boolean ta = "ta".equals(lang);
+        return switch (step) {
+            case STEP_ROLE -> ta
+                    ? "நீங்கள் எந்த வேலைப் பதவியை (Job Role) தேடுகிறீர்கள்?"
+                    : "What job role are you looking for?";
+            case STEP_CITY -> ta
+                    ? "நீங்கள் எந்த நகரத்தில் வேலை செய்ய விரும்புகிறீர்கள்? (உதா: திருச்சி, தஞ்சாவூர்)"
+                    : "Which city do you prefer to work in? (e.g., Trichy, Thanjavur)";
+            case STEP_SKILLS -> ta
+                    ? "உங்களிடம் உள்ள முக்கிய திறன்கள் (Skills) என்ன?"
+                    : "What are your key skills?";
+            case STEP_EXPERIENCE -> ta
+                    ? "உங்களுக்கு எத்தனை ஆண்டுகள் பணி அனுபவம் உள்ளது? (Fresher என்றால் 'Fresher' என்று சொல்லுங்கள்)"
+                    : "How much work experience do you have? (Say 'Fresher' if none)";
+            case STEP_SHIFT -> ta
+                    ? "நீங்கள் Full-time, Part-time அல்லது Internship எதை விரும்புகிறீர்கள்?"
+                    : "Do you prefer full-time, part-time, or an internship?";
+            case STEP_SALARY -> ta
+                    ? "மாதத்திற்கு எவ்வளவு சம்பளம் (Expected Salary) எதிர்பார்க்கிறீர்கள்?"
+                    : "What is your expected monthly salary (in INR)?";
+            default -> ta
+                    ? "உங்கள் விவரங்கள் சேமிக்கப்பட்டன."
+                    : "Your profile details are saved.";
+        };
+    }
+
+    private boolean isApplyIntent(String text) {
+        String lower = text.toLowerCase();
+        return lower.contains("apply") || lower.contains("விண்ணப்ப");
+    }
+
+    private boolean isAffirmative(String text) {
+        String lower = text.toLowerCase().trim();
+        return lower.equals("yes") || lower.equals("y") || lower.equals("ok")
+                || lower.equals("sure") || lower.equals("aam") || lower.equals("sari")
+                || lower.contains("ஆம்") || lower.contains("சரி") || lower.contains("apply");
+    }
+
+    private boolean isNegative(String text) {
+        String lower = text.toLowerCase().trim();
+        return lower.equals("no") || lower.equals("n") || lower.equals("cancel")
+                || lower.equals("illa") || lower.equals("vendam")
+                || lower.contains("இல்லை") || lower.contains("வேண்டாம்");
+    }
+
+    private void saveMessage(ChatSession session, String sender, String text, String lang) {
+        ChatMessage msg = new ChatMessage();
+        msg.setSession(session);
+        msg.setSender(sender);
+        msg.setMessageText(text);
+        msg.setLanguage(lang);
+        messageRepository.save(msg);
+    }
+
+    private ChatResponse buildResponse(
+            ChatSession session,
+            CandidateProfile profile,
+            List<ChatMessage> messages,
+            String botReply) {
+        ChatResponse response = new ChatResponse();
+        response.setSessionId(session.getId());
+        response.setLanguage(session.getLanguage());
+        response.setCurrentStep(session.getCurrentStep());
+        response.setProfileComplete(isProfileComplete(profile));
+        response.setAwaitingApplyConfirmation("AWAITING_APPLY_CONFIRM".equals(session.getStatus()));
+        response.setApplyConfirmed("APPLY_CONFIRMED".equals(session.getStatus()));
+        response.setBotReply(botReply);
+        response.setMessages(messages.stream()
+                .map(m -> new ChatMessageDto(m.getId(), m.getSender(), m.getMessageText(), m.getLanguage(), m.getCreatedAt()))
+                .toList());
+        response.setProfile(new CandidateProfileDto(
+                profile.getRole(),
+                profile.getCity(),
+                profile.getSkills(),
+                profile.getExperience(),
+                profile.getShift(),
+                profile.getExpectedSalary()
+        ));
+        return response;
+    }
+
+    private User getUserByEmail(String email) {
+        return userRepository.findByEmail(email.toLowerCase())
+                .orElseThrow(() -> new IllegalArgumentException("User not found"));
+    }
+
+    private String normalizeLang(String lang) {
+        return "ta".equalsIgnoreCase(lang) ? "ta" : "en";
+    }
+
+    private boolean hasText(String s) {
+        return s != null && !s.isBlank();
+    }
+}

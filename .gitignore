@@ -46,3 +46,7 @@ app.*.map.json
 
 # Widget Preview related
 .widget_preview/
+
+# Local backend configuration - never upload
+backend/src/main/resources/application.properties
+backend/src/test/resources/application-test.properties
