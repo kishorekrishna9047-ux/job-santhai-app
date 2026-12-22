@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import '../core/token_storage.dart';
 import '../services/api_client.dart';
@@ -30,11 +31,35 @@ class AuthProvider extends ChangeNotifier {
   Future<void> checkStoredSession() async {
     final token = await _tokenStorage.getToken();
     if (token != null && token.isNotEmpty) {
+      if (_isJwtExpired(token)) {
+        await _tokenStorage.clear();
+        _isAuthenticated = false;
+        notifyListeners();
+        return;
+      }
       _isAuthenticated = true;
       _userName = await _tokenStorage.getName();
       _userEmail = await _tokenStorage.getEmail();
       _preferredLanguage = (await _tokenStorage.getLanguage()) ?? 'en';
       notifyListeners();
+    }
+  }
+
+  bool _isJwtExpired(String token) {
+    try {
+      final parts = token.split('.');
+      if (parts.length != 3) return true;
+      final normalized = base64Url.normalize(parts[1]);
+      final payload = jsonDecode(utf8.decode(base64Url.decode(normalized)))
+          as Map<String, dynamic>;
+      final exp = payload['exp'];
+      if (exp is num) {
+        final expiry = DateTime.fromMillisecondsSinceEpoch(exp.toInt() * 1000);
+        return DateTime.now().isAfter(expiry);
+      }
+      return false;
+    } catch (_) {
+      return true;
     }
   }
 
@@ -98,6 +123,18 @@ class AuthProvider extends ChangeNotifier {
       _isLoading = false;
       notifyListeners();
     }
+  }
+
+  Future<void> updateUserName(String name) async {
+    _userName = name;
+    await _tokenStorage.saveName(name);
+    notifyListeners();
+  }
+
+  Future<void> updatePreferredLanguage(String lang) async {
+    _preferredLanguage = lang;
+    await _tokenStorage.saveLanguage(lang);
+    notifyListeners();
   }
 
   Future<void> logout() async {

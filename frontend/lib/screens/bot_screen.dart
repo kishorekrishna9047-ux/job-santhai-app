@@ -4,10 +4,13 @@ import '../models/chat_models.dart';
 import '../models/job_models.dart';
 import '../providers/auth_provider.dart';
 import '../providers/chat_provider.dart';
+import '../providers/dashboard_provider.dart';
 import '../services/voice_service.dart';
 
 class BotScreen extends StatefulWidget {
-  const BotScreen({super.key});
+  final VoiceService? voiceService;
+
+  const BotScreen({super.key, this.voiceService});
 
   @override
   State<BotScreen> createState() => _BotScreenState();
@@ -16,23 +19,32 @@ class BotScreen extends StatefulWidget {
 class _BotScreenState extends State<BotScreen> {
   final TextEditingController _textController = TextEditingController();
   final ScrollController _scrollController = ScrollController();
-  final VoiceService _voiceService = VoiceService();
+  late final VoiceService _voiceService;
+  late final bool _ownsVoiceService;
 
-  bool _isListening = false;
+  bool _isRecording = false;
   bool _ttsOn = true;
 
   @override
   void initState() {
     super.initState();
+    _ownsVoiceService = widget.voiceService == null;
+    _voiceService = widget.voiceService ?? VoiceService();
+    _ttsOn = _voiceService.ttsEnabled;
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       final auth = context.read<AuthProvider>();
       final chat = context.read<ChatProvider>();
+      await _voiceService.refreshInputDevices();
+      if (mounted) setState(() {});
+
       final botReply = await chat.initChat(
         preferredLanguage: auth.preferredLanguage,
+        userEmail: auth.userEmail,
+        userName: auth.userName,
       );
       _scrollToBottom();
       if (botReply != null && mounted) {
-        await _voiceService.speak(botReply, chat.language);
+        await _speakWithStatus(chat, botReply, chat.language);
       }
     });
   }
@@ -41,7 +53,9 @@ class _BotScreenState extends State<BotScreen> {
   void dispose() {
     _textController.dispose();
     _scrollController.dispose();
-    _voiceService.dispose();
+    if (_ownsVoiceService) {
+      _voiceService.dispose();
+    }
     super.dispose();
   }
 
@@ -57,90 +71,222 @@ class _BotScreenState extends State<BotScreen> {
     });
   }
 
-  Future<void> _sendTypedOrSpoken(String text) async {
-    final trimmed = text.trim();
-    if (trimmed.isEmpty) return;
-    _textController.clear();
-    if (_isListening) {
-      await _voiceService.stopListening();
-      if (!mounted) return;
-      setState(() => _isListening = false);
-    }
-
-    final chat = context.read<ChatProvider>();
-    _scrollToBottom();
-    final botReply = await chat.sendMessage(trimmed);
-    _scrollToBottom();
-    if (botReply != null && mounted) {
-      await _voiceService.speak(botReply, chat.language);
+  Future<void> _speakWithStatus(
+    ChatProvider chat,
+    String text,
+    String language,
+  ) async {
+    if (!_ttsOn || text.trim().isEmpty) return;
+    chat.setVoiceStage(VoiceInteractionStage.speaking);
+    await _voiceService.speak(text, language);
+    if (mounted) {
+      chat.setVoiceStage(VoiceInteractionStage.idle);
     }
   }
 
+  Future<void> _sendTypedMessage(String text) async {
+    final trimmed = text.trim();
+    if (trimmed.isEmpty) return;
+    final chat = context.read<ChatProvider>();
+    if (chat.isLoading || _isRecording) return;
+
+    _textController.clear();
+    _scrollToBottom();
+    final botReply = await chat.sendMessage(trimmed);
+    _scrollToBottom();
+    if (mounted &&
+        chat.suggestedJobs.any((j) => j.alreadyApplied)) {
+      context.read<DashboardProvider>().loadDashboard();
+    }
+    if (botReply != null && mounted) {
+      final lastMsgLang = chat.messages.isNotEmpty
+          ? chat.messages.last.language
+          : chat.language;
+      await _speakWithStatus(chat, botReply, lastMsgLang);
+    }
+  }
+
+  /// Automatic voice workflow:
+  /// Tap 1 -> start recording immediately (using headset mic if available)
+  /// Tap 2 -> stop recording -> Whisper -> NLP/Qwen -> AI Agent -> TTS reply
   Future<void> _toggleMic() async {
     final chat = context.read<ChatProvider>();
-    if (_isListening) {
-      await _voiceService.stopListening();
-      setState(() => _isListening = false);
-      return;
-    }
+    final ta = chat.language == 'ta';
+    if (chat.isLoading) return;
 
-    final started = await _voiceService.startListening(
-      language: chat.language,
-      onResult: (words) {
-        if (!mounted) return;
-        setState(() {
-          _textController.text = words;
-          _textController.selection = TextSelection.fromPosition(
-            TextPosition(offset: _textController.text.length),
+    if (!_isRecording) {
+      final err = await _voiceService.startRecording();
+      if (err != null) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text(err)),
           );
-        });
-      },
-      onStatus: (status) {
-        if (!mounted) return;
-        if (status == 'notListening' || status == 'done' || status == 'error') {
-          setState(() => _isListening = false);
         }
-      },
-    );
-
-    if (!started && mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content:
-              Text('Microphone permission or speech recognition unavailable'),
-        ),
-      );
+        return;
+      }
+      if (!mounted) return;
+      setState(() => _isRecording = true);
+      chat.setVoiceStage(VoiceInteractionStage.listening);
       return;
     }
-    setState(() => _isListening = true);
+
+    // Second tap: stop recording and automatically process via Whisper + AI Agent
+    setState(() => _isRecording = false);
+    chat.setVoiceStage(VoiceInteractionStage.analysing);
+
+    final audio = await _voiceService.stopRecording();
+    if (audio == null) {
+      chat.setVoiceStage(VoiceInteractionStage.idle);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              ta
+                  ? 'ஒலி பதிவு செய்யப்படவில்லை. மீண்டும் பேசவும்.'
+                  : 'No audio captured. Please try speaking again.',
+            ),
+          ),
+        );
+      }
+      return;
+    }
+
+    final result = await chat.sendVoiceAudio(
+      audioBytes: audio.bytes,
+      filename: audio.filename,
+    );
+    _scrollToBottom();
+    if (result != null && mounted) {
+      if (result.appliedJobIds.isNotEmpty) {
+        context.read<DashboardProvider>().loadDashboard();
+      }
+      final speakLang =
+          result.language.toLowerCase() == 'tamil' ? 'ta' : 'en';
+      await _speakWithStatus(chat, result.reply, speakLang);
+    }
+  }
+
+  Future<void> _showMicPicker() async {
+    final ta = context.read<ChatProvider>().language == 'ta';
+    final devices = await _voiceService.refreshInputDevices();
+    if (!mounted) return;
+
+    await showModalBottomSheet<void>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.headset_mic, color: Colors.teal),
+              title: Text(
+                ta ? 'மைக்ரோஃபோன் தேர்வு' : 'Select Microphone Device',
+                style: const TextStyle(fontWeight: FontWeight.bold),
+              ),
+              subtitle: Text(
+                ta
+                    ? 'ஹெட்செட் அல்லது கணினி மைக்கைத் தேர்ந்தெடுக்கவும்'
+                    : 'Choose headset or laptop microphone',
+              ),
+            ),
+            if (devices.isEmpty)
+              Padding(
+                padding: const EdgeInsets.all(16),
+                child: Text(
+                  ta
+                      ? 'மைக்ரோஃபோன் அனுமதி வழங்கிய பிறகு சாதனங்கள் தோன்றும்.'
+                      : 'Allow microphone permission in browser to list devices.',
+                ),
+              )
+            else
+              ...devices.map((d) {
+                final selected = _voiceService.selectedDevice?.id == d.id;
+                return ListTile(
+                  leading: Icon(
+                    d.label.toLowerCase().contains('head') ||
+                            d.label.toLowerCase().contains('bluetooth')
+                        ? Icons.headset_mic
+                        : Icons.mic,
+                    color: selected ? Colors.teal : Colors.grey,
+                  ),
+                  title: Text(d.label.isNotEmpty ? d.label : 'Default Microphone'),
+                  trailing: selected
+                      ? const Icon(Icons.check_circle, color: Colors.teal)
+                      : null,
+                  onTap: () {
+                    setState(() => _voiceService.selectInputDevice(d));
+                    Navigator.pop(ctx);
+                  },
+                );
+              }),
+          ],
+        ),
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     final auth = context.watch<AuthProvider>();
     final chat = context.watch<ChatProvider>();
+    final ta = chat.language == 'ta';
 
     final showJobCards = chat.profileComplete && chat.suggestedJobs.isNotEmpty;
     final totalItems = chat.messages.length + (showJobCards ? 1 : 0);
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('JobSanthai Bot'),
+        title: Text(ta ? 'JobSanthai உதவியாளர்' : 'JobSanthai Bot'),
         actions: [
+          IconButton(
+            tooltip: ta ? 'புதிய உரையாடல்' : 'New Chat',
+            icon: const Icon(Icons.add_comment_outlined),
+            onPressed: (chat.isLoading || _isRecording)
+                ? null
+                : () async {
+                    await _voiceService.stopSpeaking();
+                    final welcome = chat.startFreshChat(userName: auth.userName);
+                    _scrollToBottom();
+                    if (mounted) {
+                      await _speakWithStatus(chat, welcome, chat.language);
+                    }
+                  },
+          ),
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 4),
+            child: FilterChip(
+              label: Text(ta ? 'AI தேடல்' : 'AI Search'),
+              selected: chat.aiSearchMode,
+              onSelected: (_) => chat.toggleAiSearchMode(),
+            ),
+          ),
           Padding(
             padding: const EdgeInsets.symmetric(vertical: 8),
             child: OutlinedButton(
-              onPressed: () async {
-                await chat.toggleLanguage();
-              },
+              onPressed: (chat.isLoading || _isRecording)
+                  ? null
+                  : () async {
+                      await _voiceService.stopSpeaking();
+                      await chat.toggleLanguage();
+                      _scrollToBottom();
+                      if (mounted && chat.messages.length == 1) {
+                        await _speakWithStatus(
+                          chat,
+                          chat.messages.first.messageText,
+                          chat.language,
+                        );
+                      }
+                    },
               child: Text(
-                chat.language == 'ta' ? 'தமிழ் (ta-IN)' : 'EN (en-IN)',
+                ta ? 'தமிழ் (ta-IN)' : 'EN (en-IN)',
                 style: const TextStyle(fontWeight: FontWeight.bold),
               ),
             ),
           ),
           IconButton(
-            tooltip: _ttsOn ? 'Mute voice' : 'Unmute voice',
+            tooltip: ta
+                ? (_ttsOn ? 'குரல் நிறுத்து' : 'குரல் இயக்கு')
+                : (_ttsOn ? 'Mute voice' : 'Unmute voice'),
             icon: Icon(_ttsOn ? Icons.volume_up : Icons.volume_off),
             onPressed: () {
               setState(() => _ttsOn = !_ttsOn);
@@ -148,9 +294,13 @@ class _BotScreenState extends State<BotScreen> {
             },
           ),
           IconButton(
-            tooltip: 'Logout',
+            tooltip: ta ? 'வெளியேறு' : 'Logout',
             icon: const Icon(Icons.logout),
             onPressed: () async {
+              if (_isRecording) {
+                await _voiceService.stopRecording();
+                if (mounted) setState(() => _isRecording = false);
+              }
               await _voiceService.stopSpeaking();
               chat.reset();
               await auth.logout();
@@ -160,14 +310,25 @@ class _BotScreenState extends State<BotScreen> {
       ),
       body: Column(
         children: [
-          if (chat.profile != null) _ProfileSummaryBar(profile: chat.profile!),
+          if (chat.profile != null)
+            _ProfileSummaryBar(profile: chat.profile!, language: chat.language),
+          _MicDeviceBar(
+            deviceLabel: _voiceService.selectedDeviceLabel,
+            language: chat.language,
+            onTap: _isRecording ? null : _showMicPicker,
+          ),
+          if (chat.voiceStage != VoiceInteractionStage.idle)
+            _VoiceStatusBanner(stage: chat.voiceStage, language: chat.language),
           if (chat.error != null)
             MaterialBanner(
               content: Text(chat.error!),
               actions: [
                 TextButton(
-                  onPressed: () => chat.initChat(),
-                  child: const Text('Retry'),
+                  onPressed: () => chat.initChat(
+                    userEmail: auth.userEmail,
+                    userName: auth.userName,
+                  ),
+                  child: Text(ta ? 'மீண்டும் முயற்சி' : 'Retry'),
                 ),
               ],
             ),
@@ -182,11 +343,11 @@ class _BotScreenState extends State<BotScreen> {
                     jobs: chat.suggestedJobs,
                     language: chat.language,
                     awaitingConfirmation: chat.awaitingApplyConfirmation,
-                    onApplyAllTap: () => _sendTypedOrSpoken(
-                      chat.language == 'ta' ? 'apply pannunga' : 'apply',
+                    onApplyAllTap: () => _sendTypedMessage(
+                      ta ? 'apply pannunga' : 'apply',
                     ),
-                    onConfirmYes: () => _sendTypedOrSpoken('yes'),
-                    onConfirmNo: () => _sendTypedOrSpoken('no'),
+                    onConfirmYes: () => _sendTypedMessage(ta ? 'ஆம்' : 'yes'),
+                    onConfirmNo: () => _sendTypedMessage(ta ? 'இல்லை' : 'no'),
                   );
                 }
                 final msg = chat.messages[index];
@@ -200,16 +361,134 @@ class _BotScreenState extends State<BotScreen> {
           ),
           if (chat.isLoading)
             const Padding(
-              padding: EdgeInsets.symmetric(vertical: 6),
+              padding: EdgeInsets.symmetric(vertical: 4),
               child: LinearProgressIndicator(minHeight: 2),
             ),
           _InputBar(
             controller: _textController,
-            isListening: _isListening,
+            isRecording: _isRecording,
             isLoading: chat.isLoading,
             language: chat.language,
             onToggleMic: _toggleMic,
-            onSend: () => _sendTypedOrSpoken(_textController.text),
+            onSend: () => _sendTypedMessage(_textController.text),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _MicDeviceBar extends StatelessWidget {
+  final String deviceLabel;
+  final String language;
+  final VoidCallback? onTap;
+
+  const _MicDeviceBar({
+    required this.deviceLabel,
+    required this.language,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final ta = language == 'ta';
+    final isHeadset = deviceLabel.toLowerCase().contains('head') ||
+        deviceLabel.toLowerCase().contains('bluetooth');
+    return InkWell(
+      onTap: onTap,
+      child: Container(
+        width: double.infinity,
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+        color: Colors.grey.shade100,
+        child: Row(
+          children: [
+            Icon(
+              isHeadset ? Icons.headset_mic : Icons.mic_none,
+              size: 16,
+              color: Colors.teal.shade700,
+            ),
+            const SizedBox(width: 6),
+            Expanded(
+              child: Text(
+                ta ? 'மைக்: $deviceLabel' : 'Mic: $deviceLabel',
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 12, color: Colors.grey.shade800),
+              ),
+            ),
+            Text(
+              ta ? 'மாற்று' : 'Switch',
+              style: TextStyle(
+                fontSize: 12,
+                color: Colors.teal.shade700,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _VoiceStatusBanner extends StatelessWidget {
+  final VoiceInteractionStage stage;
+  final String language;
+
+  const _VoiceStatusBanner({required this.stage, required this.language});
+
+  @override
+  Widget build(BuildContext context) {
+    final ta = language == 'ta';
+    late final String label;
+    late final IconData icon;
+    late final Color color;
+
+    switch (stage) {
+      case VoiceInteractionStage.listening:
+        label = ta
+            ? 'கேட்கிறேன்... (நிறுத்த மைக்கை அழுத்தவும்)'
+            : 'Listening... (Tap mic to stop & send)';
+        icon = Icons.graphic_eq;
+        color = Colors.red.shade700;
+        break;
+      case VoiceInteractionStage.analysing:
+        label = ta
+            ? 'குரலை ஆய்வு செய்கிறேன்...'
+            : 'Analysing voice with Whisper...';
+        icon = Icons.psychology;
+        color = Colors.teal.shade700;
+        break;
+      case VoiceInteractionStage.searching:
+        label = ta ? 'வேலைகளைத் தேடுகிறேன்...' : 'Searching matching jobs...';
+        icon = Icons.work_outline;
+        color = Colors.teal.shade800;
+        break;
+      case VoiceInteractionStage.speaking:
+        label = ta ? 'பதில் கூறுகிறேன்...' : 'Speaking response...';
+        icon = Icons.volume_up;
+        color = Colors.teal.shade600;
+        break;
+      case VoiceInteractionStage.idle:
+        return const SizedBox.shrink();
+    }
+
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+      color: color.withValues(alpha: 0.1),
+      child: Row(
+        children: [
+          Icon(icon, size: 18, color: color),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              label,
+              style: TextStyle(
+                color: color,
+                fontWeight: FontWeight.w600,
+                fontSize: 13,
+              ),
+            ),
           ),
         ],
       ),
@@ -269,7 +548,7 @@ class _SuggestedJobsInChat extends StatelessWidget {
                         children: [
                           Expanded(
                             child: Text(
-                              job.title,
+                              '${job.title} (#${job.id})',
                               style: const TextStyle(
                                 fontWeight: FontWeight.bold,
                                 fontSize: 15,
@@ -290,7 +569,9 @@ class _SuggestedJobsInChat extends StatelessWidget {
                             child: Text(
                               job.alreadyApplied
                                   ? (ta ? 'விண்ணப்பிக்கப்பட்டது' : 'Applied')
-                                  : '${job.matchScore}% match',
+                                  : (ta
+                                      ? '${job.matchScore}% பொருத்தம்'
+                                      : '${job.matchScore}% match'),
                               style: TextStyle(
                                 fontSize: 12,
                                 fontWeight: FontWeight.w600,
@@ -312,7 +593,9 @@ class _SuggestedJobsInChat extends StatelessWidget {
                       ),
                       const SizedBox(height: 4),
                       Text(
-                        '₹${job.salaryMin} - ₹${job.salaryMax}/mo • ${job.minExperience}',
+                        ta
+                            ? '₹${job.salaryMin} - ₹${job.salaryMax}/மாதம் • ${job.minExperience}'
+                            : '₹${job.salaryMin} - ₹${job.salaryMax}/mo • ${job.minExperience}',
                         style: const TextStyle(
                           fontWeight: FontWeight.w500,
                           fontSize: 13,
@@ -320,12 +603,28 @@ class _SuggestedJobsInChat extends StatelessWidget {
                       ),
                       const SizedBox(height: 4),
                       Text(
-                        'Skills: ${job.requiredSkills}',
+                        ta
+                            ? 'திறன்கள்: ${job.requiredSkills}'
+                            : 'Skills: ${job.requiredSkills}',
                         style: TextStyle(
                           color: Colors.grey.shade600,
                           fontSize: 12,
                         ),
                       ),
+                      if (job.matchExplanation != null &&
+                          job.matchExplanation!.isNotEmpty) ...[
+                        const SizedBox(height: 4),
+                        Text(
+                          ta
+                              ? 'பொருத்தம்: ${job.matchExplanation}'
+                              : 'Match: ${job.matchExplanation}',
+                          style: TextStyle(
+                            color: Colors.teal.shade800,
+                            fontSize: 12,
+                            fontStyle: FontStyle.italic,
+                          ),
+                        ),
+                      ],
                     ],
                   ),
                 ),
@@ -368,18 +667,20 @@ class _SuggestedJobsInChat extends StatelessWidget {
 
 class _ProfileSummaryBar extends StatelessWidget {
   final CandidateProfileModel profile;
+  final String language;
 
-  const _ProfileSummaryBar({required this.profile});
+  const _ProfileSummaryBar({required this.profile, required this.language});
 
   @override
   Widget build(BuildContext context) {
+    final ta = language == 'ta';
     final chips = <String>[
-      if (profile.role != null) 'Role: ${profile.role}',
-      if (profile.city != null) 'City: ${profile.city}',
-      if (profile.skills != null) 'Skills: ${profile.skills}',
-      if (profile.experience != null) 'Exp: ${profile.experience}',
-      if (profile.shift != null) 'Shift: ${profile.shift}',
-      if (profile.expectedSalary != null) 'Salary: ₹${profile.expectedSalary}',
+      if (profile.role != null) (ta ? 'பதவி: ${profile.role}' : 'Role: ${profile.role}'),
+      if (profile.city != null) (ta ? 'நகரம்: ${profile.city}' : 'City: ${profile.city}'),
+      if (profile.skills != null) (ta ? 'திறன்கள்: ${profile.skills}' : 'Skills: ${profile.skills}'),
+      if (profile.experience != null) (ta ? 'அனுபவம்: ${profile.experience}' : 'Exp: ${profile.experience}'),
+      if (profile.shift != null) (ta ? 'நேரம்: ${profile.shift}' : 'Shift: ${profile.shift}'),
+      if (profile.expectedSalary != null) (ta ? 'சம்பளம்: ₹${profile.expectedSalary}' : 'Salary: ₹${profile.expectedSalary}'),
     ];
     if (chips.isEmpty) return const SizedBox.shrink();
 
@@ -459,7 +760,7 @@ class _ChatBubble extends StatelessWidget {
 
 class _InputBar extends StatelessWidget {
   final TextEditingController controller;
-  final bool isListening;
+  final bool isRecording;
   final bool isLoading;
   final String language;
   final VoidCallback onToggleMic;
@@ -467,7 +768,7 @@ class _InputBar extends StatelessWidget {
 
   const _InputBar({
     required this.controller,
-    required this.isListening,
+    required this.isRecording,
     required this.isLoading,
     required this.language,
     required this.onToggleMic,
@@ -476,20 +777,37 @@ class _InputBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final ta = language == 'ta';
     return SafeArea(
       child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
         decoration: BoxDecoration(
           color: Theme.of(context).scaffoldBackgroundColor,
           border: Border(top: BorderSide(color: Colors.grey.shade300)),
         ),
         child: Row(
           children: [
-            CircleAvatar(
-              backgroundColor: isListening ? Colors.red : Colors.teal,
+            AnimatedContainer(
+              duration: const Duration(milliseconds: 200),
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: isRecording ? Colors.red : Colors.teal,
+                boxShadow: isRecording
+                    ? [
+                        BoxShadow(
+                          color: Colors.red.withValues(alpha: 0.4),
+                          blurRadius: 10,
+                          spreadRadius: 2,
+                        )
+                      ]
+                    : null,
+              ),
               child: IconButton(
+                tooltip: isRecording
+                    ? (ta ? 'நிறுத்தி அனுப்பவும்' : 'Stop recording & send')
+                    : (ta ? 'பேச அழுத்தவும்' : 'Tap to speak (EN / தமிழ்)'),
                 icon: Icon(
-                  isListening ? Icons.mic : Icons.mic_none,
+                  isRecording ? Icons.stop_rounded : Icons.mic,
                   color: Colors.white,
                 ),
                 onPressed: isLoading ? null : onToggleMic,
@@ -499,14 +817,17 @@ class _InputBar extends StatelessWidget {
             Expanded(
               child: TextField(
                 controller: controller,
+                enabled: !isRecording && !isLoading,
                 textInputAction: TextInputAction.send,
                 onSubmitted: (_) => onSend(),
                 decoration: InputDecoration(
-                  hintText: isListening
-                      ? (language == 'ta' ? 'கேட்கிறேன்...' : 'Listening...')
-                      : (language == 'ta'
-                          ? 'பதில் தட்டச்சு செய்யவும் அல்லது பேசவும்...'
-                          : 'Type or speak your answer...'),
+                  hintText: isRecording
+                      ? (ta
+                          ? 'பேசுங்கள்... (நிறுத்த மைக்கை அழுத்தவும்)'
+                          : 'Listening... tap mic to stop')
+                      : (ta
+                          ? 'தட்டச்சு செய்யவும் அல்லது மைக்கில் பேசவும்...'
+                          : 'Type a message or tap mic to speak...'),
                   border: OutlineInputBorder(
                     borderRadius: BorderRadius.circular(24),
                   ),
@@ -520,7 +841,7 @@ class _InputBar extends StatelessWidget {
             const SizedBox(width: 8),
             IconButton.filled(
               icon: const Icon(Icons.send),
-              onPressed: isLoading ? null : onSend,
+              onPressed: (isLoading || isRecording) ? null : onSend,
             ),
           ],
         ),

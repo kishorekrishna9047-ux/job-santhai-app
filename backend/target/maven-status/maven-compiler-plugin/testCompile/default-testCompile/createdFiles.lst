@@ -1,0 +1,4 @@
+com\jobsanthai\controller\AuthControllerTest.class
+com\jobsanthai\controller\JobControllerTest.class
+com\jobsanthai\controller\ApplicationControllerTest.class
+com\jobsanthai\controller\ChatControllerTest.class

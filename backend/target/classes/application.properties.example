@@ -1,0 +1,14 @@
+# Copy this file to application.properties and fill in your local MySQL password and JWT secret.
+server.port=8080
+
+spring.datasource.url=jdbc:mysql://localhost:3306/jobsanthai?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC
+spring.datasource.username=root
+spring.datasource.password=
+spring.jpa.hibernate.ddl-auto=update
+
+# Must match JWT_SECRET in ai-service/.env (minimum 32 characters for HS256)
+app.jwt.secret=change-me-to-a-32-char-or-longer-shared-jwt-secret
+app.jwt.expiration-ms=86400000
+
+# Optional Gemini key for Java ChatService (FastAPI AI service uses Qwen + NLP)
+gemini.api.key=

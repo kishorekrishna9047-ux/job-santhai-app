@@ -5,6 +5,8 @@ class TokenStorage {
   static const _nameKey = 'jobsanthai_name';
   static const _emailKey = 'jobsanthai_email';
   static const _langKey = 'jobsanthai_lang';
+  static const _mobileKey = 'jobsanthai_mobile';
+  static const _notifKey = 'jobsanthai_notif';
 
   final FlutterSecureStorage _storage;
 
@@ -30,6 +32,18 @@ class TokenStorage {
 
   Future<void> saveLanguage(String language) =>
       _storage.write(key: _langKey, value: language);
+
+  Future<void> saveName(String name) =>
+      _storage.write(key: _nameKey, value: name);
+
+  Future<String?> getMobile() => _storage.read(key: _mobileKey);
+  Future<void> saveMobile(String mobile) =>
+      _storage.write(key: _mobileKey, value: mobile);
+
+  Future<bool> getNotificationsEnabled() async =>
+      (await _storage.read(key: _notifKey)) != 'false';
+  Future<void> saveNotificationsEnabled(bool enabled) =>
+      _storage.write(key: _notifKey, value: enabled ? 'true' : 'false');
 
   Future<void> clear() => _storage.deleteAll();
 }

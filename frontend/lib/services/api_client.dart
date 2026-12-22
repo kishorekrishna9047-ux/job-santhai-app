@@ -1,12 +1,14 @@
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart';
 import '../core/api_config.dart';
 import '../core/token_storage.dart';
 
 class ApiClient {
   final Dio dio;
   final TokenStorage tokenStorage;
+  VoidCallback? onUnauthorized;
 
-  ApiClient({TokenStorage? tokenStorage})
+  ApiClient({TokenStorage? tokenStorage, this.onUnauthorized})
       : tokenStorage = tokenStorage ?? TokenStorage(),
         dio = Dio(
           BaseOptions(
@@ -26,6 +28,14 @@ class ApiClient {
             }
           }
           handler.next(options);
+        },
+        onError: (error, handler) async {
+          if (error.response?.statusCode == 401 &&
+              !error.requestOptions.path.startsWith('/api/auth/')) {
+            await this.tokenStorage.clear();
+            onUnauthorized?.call();
+          }
+          handler.next(error);
         },
       ),
     );

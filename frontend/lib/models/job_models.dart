@@ -12,6 +12,7 @@ class SuggestedJobModel {
   final String description;
   final int matchScore;
   final bool alreadyApplied;
+  final String? matchExplanation;
 
   SuggestedJobModel({
     required this.id,
@@ -27,6 +28,7 @@ class SuggestedJobModel {
     required this.description,
     required this.matchScore,
     required this.alreadyApplied,
+    this.matchExplanation,
   });
 
   factory SuggestedJobModel.fromJson(Map<String, dynamic> json) {
@@ -35,15 +37,50 @@ class SuggestedJobModel {
       title: (json['title'] as String?) ?? '',
       company: (json['company'] as String?) ?? '',
       city: (json['city'] as String?) ?? '',
-      requiredSkills: (json['requiredSkills'] as String?) ?? '',
-      minExperience: (json['minExperience'] as String?) ?? '',
+      requiredSkills: (json['requiredSkills'] as String?) ??
+          (json['required_skills'] as String?) ??
+          '',
+      minExperience: (json['minExperience'] as String?) ??
+          (json['min_experience'] as String?) ??
+          '',
       shift: (json['shift'] as String?) ?? '',
-      salaryMin: (json['salaryMin'] as num?)?.toInt() ?? 0,
-      salaryMax: (json['salaryMax'] as num?)?.toInt() ?? 0,
-      jobType: (json['jobType'] as String?) ?? '',
+      salaryMin: (json['salaryMin'] as num?)?.toInt() ??
+          (json['salary_min'] as num?)?.toInt() ??
+          0,
+      salaryMax: (json['salaryMax'] as num?)?.toInt() ??
+          (json['salary_max'] as num?)?.toInt() ??
+          0,
+      jobType: (json['jobType'] as String?) ??
+          (json['job_type'] as String?) ??
+          '',
       description: (json['description'] as String?) ?? '',
-      matchScore: (json['matchScore'] as num?)?.toInt() ?? 0,
-      alreadyApplied: (json['alreadyApplied'] as bool?) ?? false,
+      matchScore: (json['matchScore'] as num?)?.toInt() ??
+          (json['match_score'] as num?)?.toInt() ??
+          0,
+      alreadyApplied: (json['alreadyApplied'] as bool?) ??
+          (json['already_applied'] as bool?) ??
+          false,
+      matchExplanation: (json['match_explanation'] as String?) ??
+          (json['matchExplanation'] as String?),
+    );
+  }
+
+  SuggestedJobModel copyWith({bool? alreadyApplied}) {
+    return SuggestedJobModel(
+      id: id,
+      title: title,
+      company: company,
+      city: city,
+      requiredSkills: requiredSkills,
+      minExperience: minExperience,
+      shift: shift,
+      salaryMin: salaryMin,
+      salaryMax: salaryMax,
+      jobType: jobType,
+      description: description,
+      matchScore: matchScore,
+      alreadyApplied: alreadyApplied ?? this.alreadyApplied,
+      matchExplanation: matchExplanation,
     );
   }
 }
