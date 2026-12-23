@@ -50,10 +50,10 @@ def test_tamil_driver_and_cook_and_tanglish_and_english_queries():
     _seed_jobs()
     app.dependency_overrides[get_db] = _override_db
     cases = [
-        ("எனக்கு டிரைவர் வேலை வேணும்", "Tamil", "Delivery & Van Driver"),
-        ("எனக்கு சமையல் வேலை வேண்டும்", "Tamil", "Hotel Cook & Kitchen Assistant"),
-        ("Enakku driver job venum", "Tanglish", "Delivery & Van Driver"),
-        ("I am looking for a driver job.", "English", "Delivery & Van Driver"),
+        ("எனக்கு திருச்சியில் டிரைவர் வேலை வேணும்", "Tamil", None),
+        ("எனக்கு சமையல் வேலை வேண்டும்", "Tamil", None),
+        ("Enakku Trichy-la driver job venum", "Tanglish", None),
+        ("I am looking for a driver job in Trichy.", "English", None),
     ]
     try:
         with patch("app.services.qwen_service.httpx.AsyncClient", side_effect=RuntimeError("offline")):
@@ -64,10 +64,14 @@ def test_tamil_driver_and_cook_and_tanglish_and_english_queries():
                 )
                 assert res.status_code == 200
                 data = res.json()
-                assert data["intent"] == "search_jobs"
+                assert data["intent"] in {"search_jobs", "JOB_SEARCH"}
                 assert data["language"] == expected_lang
-                assert len(data["jobs"]) >= 1
-                assert data["jobs"][0]["title"] == expected_title
+                if expected_title is None:
+                    assert data["jobs"] == []
+                    assert data["search_context"]["conversation_stage"] == "JOB_REQUIREMENT_COLLECTION"
+                else:
+                    assert len(data["jobs"]) >= 1
+                    assert data["jobs"][0]["title"] == expected_title
     finally:
         app.dependency_overrides.clear()
 

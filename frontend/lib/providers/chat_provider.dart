@@ -118,13 +118,15 @@ class ChatProvider extends ChangeNotifier {
 
   String _buildWelcomeMessage(String name, String lang) {
     if (lang == 'ta') {
-      return 'வணக்கம் $name! நான் JobSanthai AI உதவியாளர். நீங்கள் எந்த வகையான வேலை தேடுகிறீர்கள்? தமிழ், English அல்லது Tanglish-ல் பேசலாம் அல்லது தட்டச்சு செய்யலாம்.';
+      return 'வணக்கம் $name! JobSanthai AI Job Assistant-க்கு உங்களை வரவேற்கிறேன். நான் உங்களுக்கு வேலை தேட உதவுகிறேன். உங்களுக்கு என்ன மாதிரியான வேலை வேண்டும்?';
     }
-    return 'Hello $name! I am your JobSanthai AI assistant. What type of job are you looking for? You can speak or type in English, Tamil, or Tanglish.';
+    return 'Hello $name! Welcome to JobSanthai. I am your AI Job Assistant. I\'ll help you find suitable job opportunities. What type of job are you looking for?';
   }
 
-  Future<void> toggleLanguage() async {
-    _language = _language == 'en' ? 'ta' : 'en';
+  Future<void> setLanguage(String lang) async {
+    final normalized = lang == 'ta' ? 'ta' : 'en';
+    if (_language == normalized) return;
+    _language = normalized;
     await _tokenStorage.saveLanguage(_language);
 
     final name = _activeUserName ?? (await _tokenStorage.getName()) ?? 'there';
@@ -139,6 +141,10 @@ class ChatProvider extends ChangeNotifier {
       ];
     }
     notifyListeners();
+  }
+
+  Future<void> toggleLanguage() async {
+    await setLanguage(_language == 'en' ? 'ta' : 'en');
   }
 
   void toggleAiSearchMode() {
@@ -262,7 +268,7 @@ class ChatProvider extends ChangeNotifier {
       final transcript = await _aiSearchService.transcribeVoiceAudio(
         audioBytes: audioBytes,
         filename: filename,
-        language: 'auto',
+        language: _language == 'ta' ? 'ta' : 'en',
       );
       return transcript?.trim();
     } catch (e) {

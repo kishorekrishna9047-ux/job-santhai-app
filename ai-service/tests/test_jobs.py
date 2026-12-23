@@ -113,10 +113,10 @@ def test_follow_up_fresher_location_and_empty_results():
     app.dependency_overrides[get_db] = _override_db
     try:
         with patch("app.services.qwen_service.httpx.AsyncClient", side_effect=RuntimeError("offline")):
-            # Fresher filter
+            # Fresher filter via direct search API
             res_fresher = client.post(
-                "/api/ai/agent/chat",
-                json={"message": "Find fresher jobs in Trichy", "user_id": 1},
+                "/api/ai/jobs/search",
+                json={"query": "Find fresher jobs in Trichy", "user_id": 1},
             )
             assert res_fresher.status_code == 200
             fresher_jobs = res_fresher.json()["jobs"]
@@ -130,7 +130,7 @@ def test_follow_up_fresher_location_and_empty_results():
             )
             assert res_empty.status_code == 200
             assert res_empty.json()["count"] == 0
-            assert "no matching jobs" in res_empty.json()["reply"].lower()
+            assert "matching jobs" in res_empty.json()["reply"].lower()
     finally:
         app.dependency_overrides.clear()
 

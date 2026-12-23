@@ -25,6 +25,7 @@ async def ai_job_search(
     if payload.offset > 0:
         ctx["offset"] = payload.offset
     ctx["limit"] = payload.limit
+    ctx["skip_interview"] = True
 
     agent_res = await agent_orchestrator.handle_message(
         db=db,

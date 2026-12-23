@@ -50,7 +50,7 @@ class _HomeShellState extends State<HomeShell> {
           NavigationDestination(
             icon: const Icon(Icons.dashboard_outlined),
             selectedIcon: const Icon(Icons.dashboard),
-            label: ta ? 'பலகை' : 'Dashboard',
+            label: ta ? 'டாஷ்போர்டு' : 'Dashboard',
           ),
           NavigationDestination(
             icon: const Icon(Icons.settings_outlined),

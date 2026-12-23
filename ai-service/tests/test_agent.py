@@ -117,13 +117,13 @@ def test_agent_search_jobs_tanglish_end_to_end():
             res = client.post(
                 "/api/ai/agent/chat",
                 json={
-                    "message": "Enakku Trichy-la Python developer job venum, 2 years experience irukku.",
+                    "message": "Enakku Trichy-la Python developer job venum, 2 years experience irukku, 20000 salary full-time.",
                     "user_id": 1,
                 },
             )
         assert res.status_code == 200
         data = res.json()
-        assert data["intent"] == "search_jobs"
+        assert data["intent"] in {"search_jobs", "JOB_SEARCH"}
         assert data["language"] == "Tanglish"
         assert data["tool_used"] == "search_jobs"
         assert data["tool_status"] == "SUCCESS"

@@ -59,9 +59,9 @@ def test_full_e2e_voice_search_details_confirm_apply_and_status():
     jwt_token = pyjwt.encode({"sub": "karthik@example.com", "userId": 1}, signing_secret, algorithm="HS256")
     headers = {"Authorization": f"Bearer {jwt_token}"}
 
-    # Mock Whisper STT returning Tanglish job search query
+    # Mock Whisper STT returning complete Tanglish job search query
     mock_seg = MagicMock()
-    mock_seg.text = "Enakku Trichy-la Python developer job venum, 2 years experience irukku."
+    mock_seg.text = "Enakku Trichy-la Python developer job venum, 2 years experience irukku, 20000 salary full-time."
     mock_info = MagicMock()
     mock_info.language = "en"
     mock_info.language_probability = 0.95
@@ -110,7 +110,7 @@ def test_full_e2e_voice_search_details_confirm_apply_and_status():
             )
             assert r_voice.status_code == 200
             agent_res = r_voice.json()["agent_response"]
-            assert agent_res["intent"] == "search_jobs"
+            assert agent_res["intent"] in {"search_jobs", "JOB_SEARCH"}
             assert len(agent_res["jobs"]) >= 1
             top_job = agent_res["jobs"][0]
             assert top_job["title"] == "Python Backend Developer"

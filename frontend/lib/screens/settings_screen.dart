@@ -115,7 +115,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final auth = context.read<AuthProvider>();
     if (chat.language == lang) return;
 
-    await chat.toggleLanguage();
+    await chat.setLanguage(lang);
     await auth.updatePreferredLanguage(lang);
     try {
       await _dashboardService.updateMyProfile(preferredLanguage: lang);
@@ -204,9 +204,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
               child: SegmentedButton<String>(
                 segments: const [
                   ButtonSegment(value: 'en', label: Text('English')),
-                  ButtonSegment(value: 'ta', label: Text('தமிழ் (Tamil)')),
+                  ButtonSegment(value: 'ta', label: Text('தமிழ்')),
                 ],
-                selected: {chat.language},
+                selected: {chat.language == 'ta' ? 'ta' : 'en'},
                 onSelectionChanged: (sel) => _setLanguage(sel.first),
               ),
             ),

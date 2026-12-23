@@ -1,8 +1,9 @@
+import 'dart:async';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_tts/flutter_tts.dart';
 import 'package:record/record.dart';
-import '../core/api_config.dart';
+import 'package:speech_to_text/speech_to_text.dart';
 import 'audio_bytes_loader.dart';
 import 'web_audio_player.dart';
 
@@ -22,18 +23,22 @@ class TtsSegment {
 
 class VoiceService {
   final AudioRecorder _recorder = AudioRecorder();
+  final SpeechToText _speech = SpeechToText();
   final FlutterTts _tts = FlutterTts();
   final Dio _ttsDio = Dio(
     BaseOptions(
-      baseUrl: ApiConfig.aiServiceUrl,
-      connectTimeout: const Duration(seconds: 10),
-      receiveTimeout: const Duration(seconds: 30),
+      baseUrl: kIsWeb ? 'http://127.0.0.1:8000' : 'http://10.0.2.2:8000',
+      connectTimeout: const Duration(seconds: 5),
+      receiveTimeout: const Duration(seconds: 15),
     ),
   );
 
+  final Map<String, Uint8List> _ttsAudioCache = {};
   bool _ttsInitialized = false;
+  bool _speechInitialized = false;
   bool _ttsEnabled = true;
   bool _isRecording = false;
+  bool _usingLiveStt = false;
   int _speechGeneration = 0;
   AudioEncoder _activeEncoder = AudioEncoder.opus;
 
@@ -45,6 +50,7 @@ class VoiceService {
 
   bool get ttsEnabled => _ttsEnabled;
   bool get isListening => _isRecording;
+  bool get usingLiveStt => _usingLiveStt;
   List<InputDevice> get inputDevices => List.unmodifiable(_inputDevices);
   InputDevice? get selectedDevice => _selectedDevice;
 
@@ -155,6 +161,37 @@ class VoiceService {
     return segments;
   }
 
+  List<String> _splitIntoSentences(String text) {
+    final parts = text
+        .split(RegExp(r'(?<=[.!?\n])\s+'))
+        .map((s) => s.trim())
+        .where((s) => s.isNotEmpty)
+        .toList();
+    return parts.isEmpty ? [text.trim()] : parts;
+  }
+
+  Future<Uint8List?> _fetchTtsAudio(String sentence, String language) async {
+    final key = '$language::$sentence';
+    final cached = _ttsAudioCache[key];
+    if (cached != null) return cached;
+    try {
+      final resp = await _ttsDio.post<List<int>>(
+        '/api/ai/voice/tts',
+        data: {'text': sentence, 'language': language},
+        options: Options(responseType: ResponseType.bytes),
+      );
+      final bytes = Uint8List.fromList(resp.data ?? const <int>[]);
+      if (bytes.isNotEmpty) {
+        if (_ttsAudioCache.length > 40) {
+          _ttsAudioCache.remove(_ttsAudioCache.keys.first);
+        }
+        _ttsAudioCache[key] = bytes;
+        return bytes;
+      }
+    } catch (_) {}
+    return null;
+  }
+
   Future<void> _ensureTtsInitialized() async {
     if (_ttsInitialized) return;
     _ttsInitialized = true;
@@ -163,33 +200,44 @@ class VoiceService {
     } catch (_) {}
   }
 
-  /// Speaks the complete sentence (Tamil, English, or mixed Tamil+English).
-  /// On Web, uses FastAPI's Neural TTS (/api/ai/voice/tts) so Tamil + English
-  /// are both spoken clearly even when Windows lacks a local Tamil SAPI voice.
+  /// Fast sentence-level TTS: starts playing sentence 1 immediately while
+  /// prefetching sentence 2 in parallel, with caching and safe fallback.
   Future<void> speak(String text, String language) async {
     if (!_ttsEnabled || text.trim().isEmpty) return;
 
     final gen = ++_speechGeneration;
     await stopSpeakingInternal();
 
+    final sentences = _splitIntoSentences(text);
+
     if (kIsWeb) {
-      try {
-        final resp = await _ttsDio.post<List<int>>(
-          '/api/ai/voice/tts',
-          data: {'text': text, 'language': language},
-          options: Options(responseType: ResponseType.bytes),
-        );
+      Future<Uint8List?> nextAudioFuture = _fetchTtsAudio(sentences[0], language);
+      for (var i = 0; i < sentences.length; i++) {
         if (gen != _speechGeneration || !_ttsEnabled) return;
-        final bytes = Uint8List.fromList(resp.data ?? const <int>[]);
-        if (bytes.isNotEmpty) {
-          final played = await playAudioBytes(bytes, 'audio/mpeg');
-          if (played) return;
+        final currentBytes = await nextAudioFuture;
+        // Prefetch next sentence in parallel while current sentence plays
+        if (i + 1 < sentences.length) {
+          nextAudioFuture = _fetchTtsAudio(sentences[i + 1], language);
         }
-      } catch (_) {
-        // Fallback to browser speechSynthesis below if backend TTS is offline
+        if (gen != _speechGeneration || !_ttsEnabled) return;
+
+        if (currentBytes != null && currentBytes.isNotEmpty) {
+          final played = await playAudioBytes(currentBytes, 'audio/mpeg');
+          if (played) continue;
+        }
+        // Fallback for this sentence if backend TTS failed
+        await _speakViaDeviceTts(sentences[i], language, gen);
       }
+      return;
     }
 
+    for (final s in sentences) {
+      if (gen != _speechGeneration || !_ttsEnabled) break;
+      await _speakViaDeviceTts(s, language, gen);
+    }
+  }
+
+  Future<void> _speakViaDeviceTts(String text, String language, int gen) async {
     await _ensureTtsInitialized();
     final segments = splitBilingualSegments(text, language);
     for (final seg in segments) {
@@ -289,6 +337,64 @@ class VoiceService {
     return AudioEncoder.opus;
   }
 
+  /// Starts Google-Search-style live speech recognition streaming interim
+  /// words into [onLiveText], or falls back to audio recording for Whisper.
+  Future<String?> startLiveListening({
+    required String language,
+    required void Function(String text, bool isFinal) onLiveText,
+    required VoidCallback onListeningStopped,
+  }) async {
+    if (_isRecording) return null;
+    await stopSpeaking();
+
+    try {
+      if (!_speechInitialized) {
+        _speechInitialized = await _speech.initialize(
+          onStatus: (status) {
+            if ((status == 'notListening' || status == 'done') &&
+                _isRecording &&
+                _usingLiveStt) {
+              _isRecording = false;
+              _usingLiveStt = false;
+              onListeningStopped();
+            }
+          },
+          onError: (_) {
+            if (_isRecording && _usingLiveStt) {
+              _isRecording = false;
+              _usingLiveStt = false;
+              onListeningStopped();
+            }
+          },
+        );
+      }
+
+      if (_speechInitialized) {
+        _usingLiveStt = true;
+        _isRecording = true;
+        await _speech.listen(
+          localeId: localeFor(language),
+          listenOptions: SpeechListenOptions(
+            listenMode: ListenMode.dictation,
+            partialResults: true,
+            cancelOnError: false,
+          ),
+          onResult: (res) {
+            onLiveText(res.recognizedWords, res.finalResult);
+          },
+        );
+        return null;
+      }
+    } catch (_) {
+      _usingLiveStt = false;
+      _isRecording = false;
+    }
+
+    // Fallback to full audio capture -> Whisper STT
+    _usingLiveStt = false;
+    return startRecording();
+  }
+
   Future<String?> startRecording() async {
     if (_isRecording) return null;
     await stopSpeaking();
@@ -339,9 +445,20 @@ class VoiceService {
     }
   }
 
+  /// Stops either live STT or audio recording. Returns RecordedAudio only when
+  /// Whisper fallback was used; returns null for live STT (text already in input).
   Future<RecordedAudio?> stopRecording() async {
     if (!_isRecording) return null;
     _isRecording = false;
+
+    if (_usingLiveStt) {
+      _usingLiveStt = false;
+      try {
+        await _speech.stop();
+      } catch (_) {}
+      return null;
+    }
+
     try {
       final path = await _recorder.stop();
       if (path == null || path.isEmpty) return null;
@@ -365,7 +482,11 @@ class VoiceService {
     stopSpeaking();
     if (_isRecording) {
       _isRecording = false;
-      _recorder.stop().catchError((_) => null);
+      if (_usingLiveStt) {
+        _speech.stop();
+      } else {
+        _recorder.stop().catchError((_) => null);
+      }
     }
     _recorder.dispose();
   }

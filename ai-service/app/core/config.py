@@ -31,7 +31,7 @@ class Settings(BaseSettings):
 
     OLLAMA_BASE_URL: str = "http://localhost:11434"
     OLLAMA_MODEL: str = "qwen2.5:7b-instruct"
-    OLLAMA_TIMEOUT_SEC: float = 60.0
+    OLLAMA_TIMEOUT_SEC: float = 10.0
     WHISPER_MODEL: str = "small"
     WHISPER_DEVICE: str = "cpu"
     WHISPER_COMPUTE_TYPE: str = "int8"

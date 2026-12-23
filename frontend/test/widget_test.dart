@@ -29,6 +29,15 @@ class _FakeVoiceService extends VoiceService {
   Future<void> stopSpeaking() async {}
 
   @override
+  Future<String?> startLiveListening({
+    required String language,
+    required void Function(String text, bool isFinal) onLiveText,
+    required VoidCallback onListeningStopped,
+  }) async {
+    return startRecording();
+  }
+
+  @override
   Future<String?> startRecording() async {
     recording = true;
     return null;

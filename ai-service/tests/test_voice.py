@@ -128,9 +128,10 @@ def test_voice_to_agent_tamil_end_to_end():
         data = res.json()
         assert data["detected_language"] == "ta"
         agent = data["agent_response"]
-        assert agent["intent"] == "search_jobs"
+        assert agent["intent"] in {"search_jobs", "JOB_SEARCH"}
         assert agent["language"] == "Tamil"
-        assert len(agent["jobs"]) == 1
-        assert agent["jobs"][0]["title"] == "Python Backend Developer"
+        # Interview starts by asking experience before searching
+        assert agent["jobs"] == []
+        assert agent["search_context"]["conversation_stage"] == "JOB_REQUIREMENT_COLLECTION"
     finally:
         app.dependency_overrides.clear()

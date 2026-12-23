@@ -24,6 +24,7 @@ class _BotScreenState extends State<BotScreen> {
 
   bool _isRecording = false;
   bool _ttsOn = true;
+  String _preSpeechText = '';
   bool _isSubmitting = false;
 
   @override
@@ -112,17 +113,35 @@ class _BotScreenState extends State<BotScreen> {
     }
   }
 
-  /// Voice-to-input-field workflow:
-  /// Tap 1 -> start recording immediately (using headset mic if available)
-  /// Tap 2 -> stop recording -> Whisper transcription -> show in input field for review/editing.
-  /// Never automatically submits; user clicks Send when ready.
+  /// Google-Search-style live voice typing:
+  /// Tap 1 -> start live speech recognition -> words stream into _textController
+  /// Tap 2 -> stop listening -> user reviews/edits text and clicks Send.
+  /// Automatically falls back to Whisper upload if browser STT is unavailable.
   Future<void> _toggleMic() async {
     final chat = context.read<ChatProvider>();
     final ta = chat.language == 'ta';
     if (chat.isLoading || _isSubmitting) return;
 
     if (!_isRecording) {
-      final err = await _voiceService.startRecording();
+      _preSpeechText = _textController.text.trim();
+      final err = await _voiceService.startLiveListening(
+        language: chat.language,
+        onLiveText: (recognized, _isFinal) {
+          if (!mounted) return;
+          final combined = _preSpeechText.isEmpty
+              ? recognized
+              : '$_preSpeechText $recognized'.trim();
+          _textController.value = TextEditingValue(
+            text: combined,
+            selection: TextSelection.collapsed(offset: combined.length),
+          );
+        },
+        onListeningStopped: () {
+          if (!mounted) return;
+          setState(() => _isRecording = false);
+          chat.setVoiceStage(VoiceInteractionStage.idle);
+        },
+      );
       if (err != null) {
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
@@ -137,10 +156,17 @@ class _BotScreenState extends State<BotScreen> {
       return;
     }
 
-    // Second tap: stop recording and transcribe via Whisper into the input field
+    // Second tap: stop listening
+    final wasLiveStt = _voiceService.usingLiveStt;
     setState(() => _isRecording = false);
-    chat.setVoiceStage(VoiceInteractionStage.analysing);
+    if (wasLiveStt) {
+      await _voiceService.stopRecording();
+      chat.setVoiceStage(VoiceInteractionStage.idle);
+      return;
+    }
 
+    // Whisper fallback path when live browser STT was not available
+    chat.setVoiceStage(VoiceInteractionStage.analysing);
     final audio = await _voiceService.stopRecording();
     if (audio == null) {
       chat.setVoiceStage(VoiceInteractionStage.idle);
@@ -297,7 +323,7 @@ class _BotScreenState extends State<BotScreen> {
                       }
                     },
               child: Text(
-                ta ? 'தமிழ் (ta-IN)' : 'EN (en-IN)',
+                ta ? 'தமிழ்' : 'English',
                 style: const TextStyle(fontWeight: FontWeight.bold),
               ),
             ),
@@ -337,7 +363,14 @@ class _BotScreenState extends State<BotScreen> {
             onTap: _isRecording ? null : _showMicPicker,
           ),
           if (chat.voiceStage != VoiceInteractionStage.idle)
-            _VoiceStatusBanner(stage: chat.voiceStage, language: chat.language),
+            _VoiceStatusBanner(
+              stage: chat.voiceStage,
+              language: chat.language,
+              onStopSpeaking: () async {
+                await _voiceService.stopSpeaking();
+                if (mounted) chat.setVoiceStage(VoiceInteractionStage.idle);
+              },
+            ),
           if (chat.error != null)
             MaterialBanner(
               content: Text(chat.error!),
@@ -362,6 +395,12 @@ class _BotScreenState extends State<BotScreen> {
                     jobs: chat.suggestedJobs,
                     language: chat.language,
                     awaitingConfirmation: chat.awaitingApplyConfirmation,
+                    onJobDetailsTap: (jobId) => _sendTypedMessage(
+                      ta ? 'வேலை $jobId விவரம்' : 'Show job details for $jobId',
+                    ),
+                    onJobApplyTap: (jobId) => _sendTypedMessage(
+                      ta ? 'வேலை $jobId apply செய்யவும்' : 'Apply to job $jobId',
+                    ),
                     onApplyAllTap: () => _sendTypedMessage(
                       ta ? 'apply pannunga' : 'apply',
                     ),
@@ -452,8 +491,13 @@ class _MicDeviceBar extends StatelessWidget {
 class _VoiceStatusBanner extends StatelessWidget {
   final VoiceInteractionStage stage;
   final String language;
+  final VoidCallback? onStopSpeaking;
 
-  const _VoiceStatusBanner({required this.stage, required this.language});
+  const _VoiceStatusBanner({
+    required this.stage,
+    required this.language,
+    this.onStopSpeaking,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -509,6 +553,12 @@ class _VoiceStatusBanner extends StatelessWidget {
               ),
             ),
           ),
+          if (stage == VoiceInteractionStage.speaking && onStopSpeaking != null)
+            TextButton.icon(
+              onPressed: onStopSpeaking,
+              icon: const Icon(Icons.stop_circle_outlined, size: 16),
+              label: Text(ta ? 'நிறுத்து' : 'Stop'),
+            ),
         ],
       ),
     );
@@ -519,6 +569,8 @@ class _SuggestedJobsInChat extends StatelessWidget {
   final List<SuggestedJobModel> jobs;
   final String language;
   final bool awaitingConfirmation;
+  final void Function(int jobId) onJobDetailsTap;
+  final void Function(int jobId) onJobApplyTap;
   final VoidCallback onApplyAllTap;
   final VoidCallback onConfirmYes;
   final VoidCallback onConfirmNo;
@@ -527,6 +579,8 @@ class _SuggestedJobsInChat extends StatelessWidget {
     required this.jobs,
     required this.language,
     required this.awaitingConfirmation,
+    required this.onJobDetailsTap,
+    required this.onJobApplyTap,
     required this.onApplyAllTap,
     required this.onConfirmYes,
     required this.onConfirmNo,
@@ -646,6 +700,33 @@ class _SuggestedJobsInChat extends StatelessWidget {
                           ),
                         ),
                       ],
+                      const SizedBox(height: 8),
+                      Row(
+                        children: [
+                          OutlinedButton.icon(
+                            onPressed: () => onJobDetailsTap(job.id),
+                            icon: const Icon(Icons.info_outline, size: 16),
+                            label: Text(ta ? 'விவரம்' : 'Details'),
+                          ),
+                          const SizedBox(width: 8),
+                          FilledButton.tonalIcon(
+                            onPressed: job.alreadyApplied
+                                ? null
+                                : () => onJobApplyTap(job.id),
+                            icon: Icon(
+                              job.alreadyApplied
+                                  ? Icons.check
+                                  : Icons.send_outlined,
+                              size: 16,
+                            ),
+                            label: Text(
+                              job.alreadyApplied
+                                  ? (ta ? 'விண்ணப்பிக்கப்பட்டது' : 'Applied')
+                                  : (ta ? 'விண்ணப்பி' : 'Apply'),
+                            ),
+                          ),
+                        ],
+                      ),
                     ],
                   ),
                 ),
@@ -841,7 +922,7 @@ class _InputBar extends StatelessWidget {
                 enabled: !isRecording && !isLoading,
                 textInputAction: TextInputAction.send,
                 onSubmitted: (_) => onSend(),
-                decoration: InputDecoration(
+                    decoration: InputDecoration(
                   hintText: isRecording
                       ? (ta
                           ? 'பேசுங்கள்... (நிறுத்த மைக்கை அழுத்தவும்)'

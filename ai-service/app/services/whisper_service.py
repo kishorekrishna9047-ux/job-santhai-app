@@ -98,6 +98,12 @@ class WhisperService:
                 ),
             )
             transcript = " ".join(seg.text.strip() for seg in segments if seg.text).strip()
+            if not transcript:
+                raise AppException(
+                    message="No speech detected in the audio. Please speak clearly and try again.",
+                    status_code=422,
+                    error="Empty Transcription",
+                )
             return {
                 "transcript": transcript,
                 "detected_language": info.language or (lang or "en"),
