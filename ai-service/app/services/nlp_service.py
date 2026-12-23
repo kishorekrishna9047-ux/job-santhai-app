@@ -16,6 +16,7 @@ from scripts.train_nlp import (
     JOB_TYPE_ALIASES,
     ROLE_PHRASES,
     SKILL_ALIASES,
+    extract_job_type,
     token_features,
     tokenize_text,
 )
@@ -188,12 +189,13 @@ class NLPService:
         salary_expectation = self._parse_salary(sal_tokens)
 
         # Normalize Job Type
-        job_type = None
-        for tt in type_tokens:
-            mapped = JOB_TYPE_ALIASES.get(tt.lower())
-            if mapped:
-                job_type = mapped
-                break
+        job_type = extract_job_type(text)
+        if job_type is None:
+            for tt in type_tokens:
+                mapped = JOB_TYPE_ALIASES.get(tt.lower())
+                if mapped:
+                    job_type = mapped
+                    break
 
         return {
             "job_role": job_role,

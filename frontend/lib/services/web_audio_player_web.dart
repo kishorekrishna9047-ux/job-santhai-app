@@ -5,6 +5,9 @@ import 'dart:typed_data';
 
 html.AudioElement? _activeAudio;
 String? _activeUrl;
+Completer<bool>? _activeCompleter;
+StreamSubscription<html.Event>? _activeEndedSub;
+StreamSubscription<html.Event>? _activeErrSub;
 
 Future<bool> playAudioBytes(Uint8List bytes, String mimeType) async {
   await stopWebAudio();
@@ -13,26 +16,27 @@ Future<bool> playAudioBytes(Uint8List bytes, String mimeType) async {
   final blob = html.Blob([bytes], mimeType);
   final url = html.Url.createObjectUrlFromBlob(blob);
   final audio = html.AudioElement(url);
+  final completer = Completer<bool>();
   _activeAudio = audio;
   _activeUrl = url;
-
-  final completer = Completer<bool>();
-  late StreamSubscription<html.Event> endedSub;
-  late StreamSubscription<html.Event> errSub;
+  _activeCompleter = completer;
 
   void cleanup(bool ok) {
-    endedSub.cancel();
-    errSub.cancel();
+    _activeEndedSub?.cancel();
+    _activeErrSub?.cancel();
+    _activeEndedSub = null;
+    _activeErrSub = null;
     if (_activeUrl == url) {
       html.Url.revokeObjectUrl(url);
       _activeUrl = null;
       _activeAudio = null;
+      _activeCompleter = null;
     }
     if (!completer.isCompleted) completer.complete(ok);
   }
 
-  endedSub = audio.onEnded.listen((_) => cleanup(true));
-  errSub = audio.onError.listen((_) => cleanup(false));
+  _activeEndedSub = audio.onEnded.listen((_) => cleanup(true));
+  _activeErrSub = audio.onError.listen((_) => cleanup(false));
 
   try {
     await audio.play();
@@ -43,6 +47,11 @@ Future<bool> playAudioBytes(Uint8List bytes, String mimeType) async {
 }
 
 Future<void> stopWebAudio() async {
+  _activeEndedSub?.cancel();
+  _activeErrSub?.cancel();
+  _activeEndedSub = null;
+  _activeErrSub = null;
+
   final audio = _activeAudio;
   if (audio != null) {
     audio.pause();
@@ -53,5 +62,11 @@ Future<void> stopWebAudio() async {
   if (url != null) {
     html.Url.revokeObjectUrl(url);
     _activeUrl = null;
+  }
+  final completer = _activeCompleter;
+  _activeCompleter = null;
+  if (completer != null && !completer.isCompleted) {
+    // Complete with true so callers treat explicit stop cleanly without fallback TTS
+    completer.complete(true);
   }
 }

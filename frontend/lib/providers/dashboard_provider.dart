@@ -24,6 +24,7 @@ class DashboardProvider extends ChangeNotifier {
     if (_selectedFilter == 'PENDING') {
       return _applications
           .where((a) =>
+              a.status == 'PENDING' ||
               a.status == 'APPLIED' ||
               a.status == 'UNDER_REVIEW' ||
               a.status == 'UNDER REVIEW' ||

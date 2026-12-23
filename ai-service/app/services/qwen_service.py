@@ -125,9 +125,14 @@ class QwenService:
         language = llm_json.get("language") or nlp_result["language"]
         raw_entities = llm_json.get("entities") or {}
 
+        nlp_role = nlp_result.get("job_role")
+        llm_role = raw_entities.get("job_role")
+        # Trust deterministic NLP role if it matched a canonical role (prevents Qwen from misclassifying e.g. Driver -> IT)
+        resolved_role = nlp_role if nlp_role else llm_role
+
         entities = {
-            "job_role": raw_entities.get("job_role") or nlp_result.get("job_role"),
-            "location": raw_entities.get("location") or nlp_result.get("location"),
+            "job_role": resolved_role,
+            "location": nlp_result.get("location") or raw_entities.get("location"),
             "experience_years": (
                 raw_entities.get("experience_years")
                 if raw_entities.get("experience_years") is not None

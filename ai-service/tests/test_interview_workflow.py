@@ -149,8 +149,14 @@ def test_complete_tamil_driver_interview_summary_recommend_and_apply():
             assert d4["jobs"] == []
             assert "Licence" in d4["reply"]
 
-            # 5. Provide LMV -> shows requirement summary + actual MySQL driver job + asks which job to apply
-            r5 = client.post("/api/ai/agent/chat", headers=headers, json={"message": "LMV.", "language": "ta", "search_context": d4["search_context"]})
+            # 5. Provide LMV -> asks final requirement confirmation before searching
+            r5_confirm = client.post("/api/ai/agent/chat", headers=headers, json={"message": "LMV.", "language": "ta", "search_context": d4["search_context"]})
+            d5c = r5_confirm.json()
+            assert "இது சரியா?" in d5c["reply"]
+            assert d5c["jobs"] == []
+
+            # 5b. Confirm requirements -> shows requirement summary + actual MySQL driver job
+            r5 = client.post("/api/ai/agent/chat", headers=headers, json={"message": "ஆம்", "language": "ta", "search_context": d5c["search_context"]})
             d5 = r5.json()
             assert "உங்களுடைய வேலைத் தேவைகள்" in d5["reply"]
             assert "LMV" in d5["reply"]
@@ -198,7 +204,12 @@ def test_complete_english_driver_interview_flow():
             assert "full-time" in r3.json()["reply"].lower()
             r4 = client.post("/api/ai/agent/chat", headers=headers, json={"message": "Full-time", "language": "en", "search_context": r3.json()["search_context"]})
             assert "licence" in r4.json()["reply"].lower()
-            r5 = client.post("/api/ai/agent/chat", headers=headers, json={"message": "LMV", "language": "en", "search_context": r4.json()["search_context"]})
+            r5_confirm = client.post("/api/ai/agent/chat", headers=headers, json={"message": "LMV", "language": "en", "search_context": r4.json()["search_context"]})
+            d5c = r5_confirm.json()
+            assert "is that correct?" in d5c["reply"].lower()
+            assert d5c["jobs"] == []
+
+            r5 = client.post("/api/ai/agent/chat", headers=headers, json={"message": "Yes", "language": "en", "search_context": d5c["search_context"]})
             d5 = r5.json()
             assert "Your job preferences:" in d5["reply"]
             assert len(d5["jobs"]) == 1

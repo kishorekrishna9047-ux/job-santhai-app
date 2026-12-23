@@ -38,6 +38,21 @@ class ProfileUpdateRequest(BaseModel):
     skills: Optional[str] = None
 
 
+ALLOWED_APPLICATION_STATUSES = {
+    "APPLIED",
+    "PENDING",
+    "UNDER_REVIEW",
+    "SHORTLISTED",
+    "INTERVIEW_SCHEDULED",
+    "SELECTED",
+    "REJECTED",
+}
+
+
+class ApplicationStatusUpdateRequest(BaseModel):
+    status: str = Field(..., min_length=3, max_length=30)
+
+
 @router.get("/applications/my", summary="Get Logged-In User's Applications")
 async def get_my_applications(
     db: Session = Depends(get_db),
@@ -46,7 +61,7 @@ async def get_my_applications(
     """Fetch real applications and summary counts for the authenticated user only."""
     rows = db.execute(
         select(Application, Job)
-        .join(Job, Application.job_id == Job.id)
+        .outerjoin(Job, Application.job_id == Job.id)
         .where(Application.user_id == auth_user.user_id)
         .order_by(Application.applied_at.desc())
     ).all()
@@ -55,7 +70,7 @@ async def get_my_applications(
     counts = {"total": 0, "selected": 0, "pending": 0, "shortlisted": 0, "rejected": 0}
 
     for app, job in rows:
-        status_norm = (app.status or "APPLIED").upper()
+        status_norm = (app.status or "PENDING").upper()
         counts["total"] += 1
         if status_norm == "SELECTED":
             counts["selected"] += 1
@@ -69,23 +84,56 @@ async def get_my_applications(
         apps.append(
             {
                 "application_id": app.id,
-                "job_id": job.id,
-                "title": job.title,
-                "company": job.company,
-                "city": job.city,
-                "salary_min": job.salary_min or 0,
-                "salary_max": job.salary_max or 0,
-                "shift": job.shift or "",
-                "job_type": job.job_type or "",
-                "required_skills": job.required_skills or "",
-                "min_experience": job.min_experience or "",
-                "description": job.description or "",
+                "job_id": job.id if job else app.job_id,
+                "title": job.title if job else f"Job #{app.job_id} (Unavailable)",
+                "company": job.company if job else "Unavailable",
+                "city": job.city if job else "-",
+                "salary_min": (job.salary_min or 0) if job else 0,
+                "salary_max": (job.salary_max or 0) if job else 0,
+                "shift": (job.shift or "") if job else "",
+                "job_type": (job.job_type or "") if job else "",
+                "required_skills": (job.required_skills or "") if job else "",
+                "min_experience": (job.min_experience or "") if job else "",
+                "description": (job.description or "") if job else "This job listing is no longer active.",
                 "status": status_norm,
                 "applied_at": app.applied_at.isoformat() if app.applied_at else None,
             }
         )
 
     return {"summary": counts, "applications": apps}
+
+
+@router.patch("/applications/{application_id}/status", summary="Update Application Status")
+async def update_application_status(
+    application_id: int,
+    payload: ApplicationStatusUpdateRequest,
+    db: Session = Depends(get_db),
+    auth_user: AuthenticatedUser = Depends(_require_user),
+) -> dict:
+    """Persist an application status update in MySQL."""
+    new_status = payload.status.strip().upper().replace(" ", "_")
+    if new_status not in ALLOWED_APPLICATION_STATUSES:
+        raise AppException(
+            f"Invalid status '{payload.status}'. Allowed: {sorted(ALLOWED_APPLICATION_STATUSES)}",
+            status_code=400,
+            error="Bad Request",
+        )
+    app_row = db.execute(
+        select(Application).where(Application.id == application_id)
+    ).scalar_one_or_none()
+    if not app_row:
+        raise AppException("Application not found.", status_code=404, error="Not Found")
+
+    app_row.status = new_status
+    db.commit()
+    db.refresh(app_row)
+    return {
+        "updated": True,
+        "application_id": app_row.id,
+        "job_id": app_row.job_id,
+        "user_id": app_row.user_id,
+        "status": app_row.status,
+    }
 
 
 @router.get("/profile/me", summary="Get Logged-In User's Profile")

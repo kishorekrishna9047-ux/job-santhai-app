@@ -58,7 +58,7 @@ public class ApplicationService {
             Application app = new Application();
             app.setUser(user);
             app.setJob(job);
-            app.setStatus("APPLIED");
+            app.setStatus("PENDING");
             applicationRepository.save(app);
             appliedIds.add(jobId);
         }

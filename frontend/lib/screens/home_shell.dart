@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../providers/chat_provider.dart';
+import '../providers/dashboard_provider.dart';
 import '../services/voice_service.dart';
 import 'bot_screen.dart';
 import 'dashboard_screen.dart';
@@ -40,7 +41,12 @@ class _HomeShellState extends State<HomeShell> {
       ),
       bottomNavigationBar: NavigationBar(
         selectedIndex: _currentIndex,
-        onDestinationSelected: (idx) => setState(() => _currentIndex = idx),
+        onDestinationSelected: (idx) {
+          setState(() => _currentIndex = idx);
+          if (idx == 1) {
+            context.read<DashboardProvider>().loadDashboard();
+          }
+        },
         destinations: [
           NavigationDestination(
             icon: const Icon(Icons.smart_toy_outlined),

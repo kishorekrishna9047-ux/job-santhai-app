@@ -61,6 +61,12 @@ class _DashboardScreenState extends State<DashboardScreen> {
           Colors.red.shade100,
           Colors.red.shade900
         );
+      case 'PENDING':
+        return (
+          ta ? 'நிலுவையில்' : 'Pending',
+          Colors.orange.shade100,
+          Colors.orange.shade900
+        );
       default:
         return (
           ta ? 'விண்ணப்பிக்கப்பட்டது' : 'Applied',

@@ -81,7 +81,9 @@ class _BotScreenState extends State<BotScreen> {
     if (!_ttsOn || text.trim().isEmpty) return;
     chat.setVoiceStage(VoiceInteractionStage.speaking);
     await _voiceService.speak(text, language);
-    if (mounted) {
+    if (mounted &&
+        !_isRecording &&
+        chat.voiceStage == VoiceInteractionStage.speaking) {
       chat.setVoiceStage(VoiceInteractionStage.idle);
     }
   }
@@ -93,10 +95,19 @@ class _BotScreenState extends State<BotScreen> {
     if (_isSubmitting || chat.isLoading || _isRecording) return;
 
     _isSubmitting = true;
+    _preSpeechText = '';
     _textController.clear();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _isSubmitting) {
+        _textController.clear();
+      }
+    });
     _scrollToBottom();
     try {
       final botReply = await chat.sendMessage(trimmed);
+      if (mounted) {
+        _textController.clear();
+      }
       _scrollToBottom();
       if (mounted &&
           chat.suggestedJobs.any((j) => j.alreadyApplied)) {
@@ -123,11 +134,15 @@ class _BotScreenState extends State<BotScreen> {
     if (chat.isLoading || _isSubmitting) return;
 
     if (!_isRecording) {
+      await _voiceService.stopSpeaking();
+      if (chat.voiceStage == VoiceInteractionStage.speaking) {
+        chat.setVoiceStage(VoiceInteractionStage.idle);
+      }
       _preSpeechText = _textController.text.trim();
       final err = await _voiceService.startLiveListening(
         language: chat.language,
         onLiveText: (recognized, _isFinal) {
-          if (!mounted) return;
+          if (!mounted || _isSubmitting || !_isRecording) return;
           final combined = _preSpeechText.isEmpty
               ? recognized
               : '$_preSpeechText $recognized'.trim();
@@ -411,8 +426,27 @@ class _BotScreenState extends State<BotScreen> {
                 final msg = chat.messages[index];
                 return _ChatBubble(
                   message: msg,
-                  onSpeak: () =>
-                      _voiceService.speak(msg.messageText, msg.language),
+                  onSpeak: () async {
+                    if (_voiceService.isSpeaking &&
+                        _voiceService.currentSpeakingText ==
+                            msg.messageText.trim()) {
+                      await _voiceService.stopSpeaking();
+                      if (mounted &&
+                          chat.voiceStage == VoiceInteractionStage.speaking) {
+                        chat.setVoiceStage(VoiceInteractionStage.idle);
+                      }
+                    } else {
+                      if (mounted) {
+                        chat.setVoiceStage(VoiceInteractionStage.speaking);
+                      }
+                      await _voiceService.speak(msg.messageText, msg.language);
+                      if (mounted &&
+                          !_isRecording &&
+                          chat.voiceStage == VoiceInteractionStage.speaking) {
+                        chat.setVoiceStage(VoiceInteractionStage.idle);
+                      }
+                    }
+                  },
                 );
               },
             ),

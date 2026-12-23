@@ -129,6 +129,14 @@ class ChatProvider extends ChangeNotifier {
     _language = normalized;
     await _tokenStorage.saveLanguage(_language);
 
+    if (_aiSearchContext != null) {
+      _aiSearchContext = {
+        ..._aiSearchContext!,
+        'active_language': normalized == 'ta' ? 'Tamil' : 'English',
+        'language_manually_selected': true,
+      };
+    }
+
     final name = _activeUserName ?? (await _tokenStorage.getName()) ?? 'there';
     if (_messages.length <= 1 &&
         (_messages.isEmpty || _messages.first.isBot)) {
@@ -228,15 +236,11 @@ class ChatProvider extends ChangeNotifier {
               lower == 'confirm' ||
               lower.contains('ஆம்') ||
               lower.contains('சரி'));
-      final pendingIds = _pendingAiJobIds.isNotEmpty
-          ? _pendingAiJobIds
-          : _suggestedJobs.map((j) => j.id).toList();
-
       final res = await _aiSearchService.sendAgentChat(
         message: query,
         language: _language,
         confirmApply: isExplicitConfirm,
-        pendingJobIds: pendingIds,
+        pendingJobIds: _pendingAiJobIds,
         searchContext: _aiSearchContext,
       );
       return _handleAiResult(res);
@@ -268,7 +272,7 @@ class ChatProvider extends ChangeNotifier {
       final transcript = await _aiSearchService.transcribeVoiceAudio(
         audioBytes: audioBytes,
         filename: filename,
-        language: _language == 'ta' ? 'ta' : 'en',
+        language: 'auto',
       );
       return transcript?.trim();
     } catch (e) {

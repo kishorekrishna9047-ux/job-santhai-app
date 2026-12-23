@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.models.application import Application
 from app.models.job import Job
+from scripts.train_nlp import CITY_ALIASES
 
 
 @dataclass
@@ -21,6 +22,17 @@ class MatchCriteria:
     experience_years: Optional[float] = None
     salary_expectation: Optional[int] = None
     job_type: Optional[str] = None
+    driving_licence: Optional[str] = None
+    strict_role: bool = True
+
+
+def _normalize_city(city: str | None) -> Optional[str]:
+    if not city:
+        return None
+    cleaned = city.strip().lower()
+    if cleaned in {"anywhere", "any", "any city", "any location"}:
+        return None
+    return CITY_ALIASES.get(cleaned, city.strip().title())
 
 
 GENERIC_ROLE_WORDS = {"developer", "engineer", "job", "jobs", "role", "work", "velai", "staff", "executive"}
@@ -94,11 +106,17 @@ def score_and_explain_job(
 
     # 3. Location compatibility (20 pts)
     location_score = 0
-    if criteria.location and job.city:
-        c, j = criteria.location.strip().lower(), job.city.strip().lower()
+    requested_city = _normalize_city(criteria.location)
+    job_city = _normalize_city(job.city) or (job.city or "")
+    location_mismatch = False
+    if requested_city and job_city:
+        c, j = requested_city.lower(), job_city.lower()
         if c == j or c in j or j in c:
             location_score = 20
             reasons.append(f"Located in preferred city ({job.city})")
+        else:
+            location_mismatch = True
+            reasons.append(f"Located in {job.city} (requested {requested_city})")
 
     # 4. Experience compatibility (15 pts)
     exp_score = 0
@@ -112,14 +130,28 @@ def score_and_explain_job(
             exp_score = 8
             reasons.append(f"Close experience match ({job.min_experience})")
 
-    # Optional job_type & salary notes (tie-breaker / context)
+    # 5. Job-type, Salary & Driving Licence context
     if criteria.job_type:
         jt = criteria.job_type.strip().lower()
         if jt in (job.shift or "").lower() or jt in (job.job_type or "").lower():
             reasons.append(f"Matches {criteria.job_type} preference")
+    below_expected_salary = False
+    meets_expected_salary = True
     if criteria.salary_expectation is not None and job.salary_max is not None:
         if criteria.salary_expectation <= job.salary_max:
-            reasons.append(f"Within salary range (₹{job.salary_min}-₹{job.salary_max})")
+            reasons.append(f"Meets expected salary (₹{job.salary_min:,}-₹{job.salary_max:,}/mo)")
+        else:
+            below_expected_salary = True
+            meets_expected_salary = False
+            reasons.append(
+                f"Salary ₹{job.salary_min:,}-₹{job.salary_max:,}/mo is below expected ₹{criteria.salary_expectation:,}/mo"
+            )
+
+    if criteria.driving_licence and criteria.driving_licence.lower() not in {"none", "no"}:
+        lic = criteria.driving_licence.strip()
+        job_text = f"{job.title or ''} {job.required_skills or ''} {job.description or ''}".lower()
+        if lic.lower() in job_text or "driving" in job_text or "driver" in job_text:
+            reasons.append(f"Driving licence ({lic}) noted")
 
     total_score = min(100, skill_score + role_score + location_score + exp_score)
     explanation = "; ".join(reasons) if reasons else "General catalog match"
@@ -146,6 +178,9 @@ def score_and_explain_job(
         "match_reasons": reasons,
         "match_explanation": explanation,
         "already_applied": already_applied,
+        "location_mismatch": location_mismatch,
+        "below_expected_salary": below_expected_salary,
+        "meets_expected_salary": meets_expected_salary,
     }
 
 
@@ -174,7 +209,7 @@ def search_and_rank_jobs(
         for job in jobs
     ]
 
-    # Filter to positive matches when criteria were given; keep job_type filter strict if requested
+    # 1. Role & skill filtering: prioritize exact role matches; never return unrelated roles
     has_criteria = any(
         [
             criteria.job_role,
@@ -184,32 +219,65 @@ def search_and_rank_jobs(
             criteria.job_type,
         ]
     )
-    if criteria.job_type:
+    role_exact_count = 0
+    if criteria.job_role and criteria.strict_role:
+        role_matched = [j for j in scored if j["score_breakdown"]["role"] > 0]
+        role_exact_count = len(role_matched)
+        if role_matched:
+            ranked = role_matched
+        elif criteria.skills:
+            # Only related-skill fallback (e.g. Driving -> Delivery), never unrelated IT jobs
+            ranked = [j for j in scored if j["score_breakdown"]["skills"] > 0]
+        else:
+            ranked = []
+    elif criteria.job_role or criteria.skills:
+        ranked = [
+            j
+            for j in scored
+            if j["score_breakdown"]["role"] > 0
+            or j["score_breakdown"]["skills"] > 0
+        ]
+    elif has_criteria:
+        ranked = [j for j in scored if j["match_score"] > 0]
+    else:
+        ranked = scored
+
+    # 2. Job-type prioritization (filter if exact matches exist)
+    if criteria.job_type and ranked:
         jt = criteria.job_type.strip().lower()
         type_filtered = [
             j
-            for j in scored
+            for j in ranked
             if jt in (j.get("job_type") or "").lower()
             or jt in (j.get("shift") or "").lower()
         ]
         if type_filtered:
-            scored = type_filtered
+            ranked = type_filtered
 
-    if has_criteria:
-        # Never pad with unrelated jobs: require role/skill match when role or skills are specified
-        if criteria.job_role or criteria.skills:
-            ranked = [
-                j
-                for j in scored
-                if j["score_breakdown"]["role"] > 0
-                or j["score_breakdown"]["skills"] > 0
-            ]
-        else:
-            ranked = [j for j in scored if j["match_score"] > 0]
-    else:
-        ranked = scored
+    # 3. Location prioritization: keep exact city matches when available;
+    # only fall back to other cities if 0 exact-city matches exist (with explicit flag)
+    requested_city = _normalize_city(criteria.location)
+    exact_location_count = len(ranked)
+    if requested_city and ranked:
+        exact_loc = [j for j in ranked if not j.get("location_mismatch")]
+        exact_location_count = len(exact_loc)
+        if exact_loc:
+            ranked = exact_loc
 
-    ranked.sort(key=lambda j: (-j["match_score"], j["id"]))
+    # 4. Salary prioritization: jobs meeting expected salary come first
+    exact_salary_count = len(ranked)
+    if criteria.salary_expectation is not None and ranked:
+        exact_sal = [j for j in ranked if j.get("meets_expected_salary", True)]
+        exact_salary_count = len(exact_sal)
+
+    ranked.sort(
+        key=lambda j: (
+            0 if not j.get("location_mismatch") else 1,
+            0 if j.get("meets_expected_salary", True) else 1,
+            -j["match_score"],
+            j["id"],
+        )
+    )
     total_matches = len(ranked)
     page = ranked[offset : offset + limit]
 
@@ -219,5 +287,10 @@ def search_and_rank_jobs(
         "offset": offset,
         "limit": limit,
         "has_more": (offset + limit) < total_matches,
+        "requested_location": requested_city,
+        "exact_location_count": exact_location_count,
+        "requested_salary": criteria.salary_expectation,
+        "exact_salary_count": exact_salary_count,
+        "role_exact_count": role_exact_count,
         "jobs": page,
     }

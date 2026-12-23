@@ -11,6 +11,7 @@ class SearchJobsInput(BaseModel):
     experience_years: Optional[float] = Field(default=None, ge=0)
     salary_expectation: Optional[int] = Field(default=None, ge=0)
     job_type: Optional[str] = None
+    driving_licence: Optional[str] = None
     limit: int = Field(default=5, ge=1, le=20)
 
 

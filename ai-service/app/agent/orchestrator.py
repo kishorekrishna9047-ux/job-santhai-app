@@ -13,7 +13,13 @@ from app.agent.tools import JobAgentTools
 from app.core.logging import get_logger
 from app.models.agent_log import AIAgentLog
 from app.services.qwen_service import qwen_service
-from scripts.train_nlp import CITY_ALIASES, JOB_TYPE_ALIASES, ROLE_PHRASES, SKILL_ALIASES
+from scripts.train_nlp import (
+    CITY_ALIASES,
+    JOB_TYPE_ALIASES,
+    ROLE_PHRASES,
+    SKILL_ALIASES,
+    extract_job_type,
+)
 
 logger = get_logger(__name__)
 
@@ -81,27 +87,84 @@ GENERAL_CONV_PATTERNS = (
 )
 
 ORDINAL_PATTERNS: list[tuple[re.Pattern[str], int]] = [
-    (re.compile(r"\b(1st|first)\b|முதல்", re.IGNORECASE), 0),
-    (re.compile(r"\b(2nd|second)\b|இரண்டாவது", re.IGNORECASE), 1),
-    (re.compile(r"\b(3rd|third)\b|மூன்றாவது", re.IGNORECASE), 2),
-    (re.compile(r"\b(4th|fourth)\b|நான்காவது", re.IGNORECASE), 3),
-    (re.compile(r"\b(5th|fifth)\b|ஐந்தாவது", re.IGNORECASE), 4),
+    (re.compile(r"\b(1st|first|one\b.*\bfirst|mudhal)\b|முதல்", re.IGNORECASE), 0),
+    (re.compile(r"\b(2nd|second|renduavathu|rendavathu|irandavathu)\b|இரண்டாவது", re.IGNORECASE), 1),
+    (re.compile(r"\b(3rd|third|moonavathu|moondravathu)\b|மூன்றாவது", re.IGNORECASE), 2),
+    (re.compile(r"\b(4th|fourth|naalavathu)\b|நான்காவது", re.IGNORECASE), 3),
+    (re.compile(r"\b(5th|fifth|aindhavathu)\b|ஐந்தாவது", re.IGNORECASE), 4),
 ]
 
 
-def _normalize_language(raw_lang: str | None, preferred_lang: str | None = None) -> str:
-    if preferred_lang:
-        pl = preferred_lang.strip().lower()
-        if pl in {"ta", "tamil"}:
+_TAMIL_CHAR_RE = re.compile(r"[\u0B80-\u0BFF]")
+_NEUTRAL_SHORT_TOKENS = {
+    "yes", "y", "no", "n", "ok", "lmv", "hmv", "mcwg", "trichy", "chennai",
+    "madurai", "coimbatore", "salem", "karur", "thanjavur", "pudukkottai",
+    "full", "part", "time", "full-time", "part-time", "internship", "intern",
+    "fresher", "driver", "cook", "electrician", "skip", "negotiable",
+    "year", "years", "yr", "yrs", "month", "months", "rupees", "rs", "inr",
+}
+_TANGLISH_MARKERS = re.compile(
+    r"\b(venum|irukku|iruku|enakku|ungalukku|velai|thevai|dhaan|illa|illai|panna|"
+    r"pannunga|sollunga|evlo|endha|epdi|eppadi|nalla|vanakkam|nandri|naan|"
+    r"mudhal|renduavathu|rendavathu|irandavathu|moonavathu|kadaisi)\b|-la\b|-ku\b",
+    re.IGNORECASE,
+)
+
+
+def _detect_message_language(
+    message: str,
+    nlp_lang: str | None = None,
+    active_language: str | None = None,
+    preferred_lang: str | None = None,
+) -> str:
+    """Dynamically detect the language of the user's latest meaningful message."""
+    cleaned = message.strip()
+    if _TAMIL_CHAR_RE.search(cleaned):
+        return "Tamil"
+
+    if _TANGLISH_MARKERS.search(cleaned):
+        return "Tanglish"
+
+    words = [w.lower() for w in re.findall(r"[A-Za-z]+", cleaned)]
+    meaningful_en = [w for w in words if w not in _NEUTRAL_SHORT_TOKENS and len(w) >= 2]
+
+    # Short/neutral reply (e.g. "20000", "2 years", "Trichy", "LMV", "Yes", "Full-time") -> keep active language
+    if not meaningful_en:
+        if active_language in {"Tamil", "English", "Tanglish"}:
+            return active_language
+        if preferred_lang:
+            pl = preferred_lang.strip().lower()
+            if pl in {"ta", "tamil"}:
+                return "Tamil"
+            if pl in {"en", "english"}:
+                return "English"
+
+    if meaningful_en:
+        return "English"
+    if nlp_lang:
+        rl = nlp_lang.strip().lower()
+        if rl in {"ta", "tamil"}:
             return "Tamil"
-        if pl in {"en", "english"}:
-            return "English"
+        if rl == "tanglish":
+            return "Tanglish"
+    return "English"
+
+
+def _normalize_language(raw_lang: str | None, preferred_lang: str | None = None) -> str:
     if raw_lang:
         rl = raw_lang.strip().lower()
         if rl in {"ta", "tamil"}:
             return "Tamil"
         if rl == "tanglish":
             return "Tanglish"
+        if rl in {"en", "english"}:
+            return "English"
+    if preferred_lang:
+        pl = preferred_lang.strip().lower()
+        if pl in {"ta", "tamil"}:
+            return "Tamil"
+        if pl in {"en", "english"}:
+            return "English"
     return "English"
 
 
@@ -179,6 +242,116 @@ def _slot_question(slot: str, language: str, collected: dict[str, Any] | None = 
     }.get(slot, "Tell me about the job you are looking for.")
 
 
+_NEXT_JOB_RE = re.compile(
+    r"\b(show\s+more|more\s+jobs|another\s+job|next\s+job|vera\s+job|innum\s+(?:\w+\s+)?job)\b|"
+    r"வேறு\s*வேலை|இன்னும்",
+    re.IGNORECASE,
+)
+_DENY_JOB_RE = re.compile(
+    r"\b(don'?t\s+want|not\s+interested|no\s+thanks|skip\s+this\s+job|vendam|illa)\b|"
+    r"வேண்டாம்|இல்லை",
+    re.IGNORECASE,
+)
+
+
+def _classify_semantic_intent(
+    lower_msg: str,
+    last_asked_slot: Optional[str],
+    is_yes: bool,
+    is_no: bool,
+    ordinal_job_id: Optional[int],
+    pending_job_ids: list[int],
+    collected: dict[str, Any],
+) -> str:
+    if lower_msg in {"cancel", "stop", "ரத்து"}:
+        return "CANCEL"
+    if _detect_explicit_greeting_or_chitchat(lower_msg) == "GREETING":
+        return "GREETING"
+    if "help" in lower_msg or "உதவி" in lower_msg:
+        return "HELP"
+    if is_yes and pending_job_ids:
+        return "CONFIRM"
+    if is_no or _DENY_JOB_RE.search(lower_msg):
+        return "DENY"
+    if _NEXT_JOB_RE.search(lower_msg):
+        return "NEXT_JOB"
+    if ordinal_job_id is not None:
+        return "SELECT_JOB"
+    if "apply" in lower_msg or "விண்ணப்ப" in lower_msg:
+        return "APPLY_JOB"
+    if any(k in lower_msg for k in ("change", "instead", "prefer", "மாற்று")) and bool(collected):
+        return "CHANGE_PREFERENCE"
+    if last_asked_slot == "job_role":
+        return "PROVIDE_JOB_ROLE"
+    if last_asked_slot == "location":
+        return "PROVIDE_LOCATION"
+    if last_asked_slot == "experience_years":
+        return "PROVIDE_EXPERIENCE"
+    if last_asked_slot == "expected_salary":
+        return "PROVIDE_SALARY"
+    if last_asked_slot == "job_type":
+        return "PROVIDE_JOB_TYPE"
+    return "JOB_SEARCH"
+
+
+def _build_confirmation_prompt(collected: dict[str, Any], language: str) -> str:
+    role = collected.get("job_role") or "Job"
+    loc = collected.get("location") or ("Anywhere" if language != "Tamil" else "எந்த இடமும்")
+    exp_val = collected.get("experience_years")
+    if exp_val == 0:
+        exp_str = "Fresher"
+    elif exp_val is not None:
+        exp_str = f"{exp_val} வருட அனுபவம்" if language == "Tamil" else f"{exp_val} years of experience"
+    else:
+        exp_str = None
+    sal = collected.get("expected_salary")
+    sal_str = (
+        f"₹{sal:,}"
+        if isinstance(sal, int)
+        else (str(sal) if sal else None)
+    )
+    jtype = collected.get("job_type")
+    lic = collected.get("driving_licence")
+    skills = collected.get("skills")
+
+    if language == "Tamil":
+        parts = [f"{loc} பகுதியில் {jtype or ''} {role} வேலை".strip()]
+        if exp_str:
+            parts.append(exp_str)
+        if sal_str:
+            parts.append(f"எதிர்பார்க்கும் சம்பளம் {sal_str}")
+        if lic and str(lic).lower() != "none":
+            parts.append(f"{lic} ஓட்டுநர் உரிமம்")
+        elif skills:
+            s_str = ", ".join(skills) if isinstance(skills, list) else str(skills)
+            parts.append(f"திறன்கள்: {s_str}")
+        return f"நீங்கள் {', '.join(parts)} தேடுகிறீர்கள். இது சரியா?"
+
+    parts = [f"a {jtype + ' ' if jtype else ''}{role} job in {loc}"]
+    if exp_str:
+        parts.append(f"with {exp_str}")
+    if sal_str:
+        parts.append(f"an expected salary of {sal_str}")
+    if lic and str(lic).lower() != "none":
+        parts.append(f"and an {lic} driving licence")
+    elif skills:
+        s_str = ", ".join(skills) if isinstance(skills, list) else str(skills)
+        parts.append(f"and skills in {s_str}")
+    return f"You're looking for {', '.join(parts)}. Is that correct?"
+
+
+def _extract_target_city(lower_msg: str) -> Optional[str]:
+    """Return the latest-occurring city alias in the message (handles 'from Trichy to Chennai')."""
+    best_pos = -1
+    best_city: Optional[str] = None
+    for alias, canonical in CITY_ALIASES.items():
+        idx = lower_msg.rfind(alias)
+        if idx > best_pos:
+            best_pos = idx
+            best_city = canonical
+    return best_city
+
+
 def _build_requirement_summary(collected: dict[str, Any], language: str) -> str:
     role = collected.get("job_role") or "-"
     loc = collected.get("location") or ("Anywhere" if language == "English" else "எந்த இடமும்")
@@ -231,6 +404,9 @@ WORD_NUMBERS: dict[str, int] = {
     "zero": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
     "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
     "fifteen": 15, "twenty": 20, "twenty five": 25, "thirty": 30,
+    "onnu": 1, "oru": 1, "rendu": 2, "irandu": 2, "moonu": 3, "naalu": 4,
+    "anju": 5, "aaru": 6, "ezhu": 7, "ettu": 8, "onbathu": 9, "paththu": 10,
+    "padhinanju": 15, "irubadhu": 20, "muppadhu": 30,
     "ஒன்று": 1, "ஒரு": 1, "இரண்டு": 2, "மூன்று": 3, "நான்கு": 4, "ஐந்து": 5,
     "பத்து": 10, "பதினைந்து": 15, "இருபது": 20, "முப்பது": 30,
     "பத்தாயிரம்": 10000, "பதினைந்தாயிரம்": 15000, "இருபதாயிரம்": 20000,
@@ -297,12 +473,17 @@ def _parse_slot_answer(slot: str, text: str) -> Any:
         return None
 
     if slot == "driving_licence":
+        if lower in {"no", "n", "none", "illai", "illa"} or "இல்லை" in lower:
+            return "None"
         for lic in ("hmv", "lmv", "mcwg", "transport", "commercial", "two wheeler", "heavy", "light"):
             if lic in lower:
                 return lic.upper()
         return cleaned if len(cleaned) >= 2 else None
 
     if slot == "job_type":
+        extracted = extract_job_type(cleaned)
+        if extracted:
+            return extracted
         for alias, canonical in JOB_TYPE_ALIASES.items():
             if alias in lower:
                 return canonical
@@ -324,10 +505,26 @@ def _parse_slot_answer(slot: str, text: str) -> Any:
     return None
 
 
-def _resolve_ordinal_job_id(lower_msg: str, recommended_ids: list[int]) -> Optional[int]:
+def _resolve_ordinal_job_id(
+    lower_msg: str,
+    recommended_ids: list[int],
+    recommended_jobs: list[dict[str, Any]] | None = None,
+) -> Optional[int]:
+    if not recommended_ids:
+        return None
+    if re.search(r"\b(last|final)\b|கடைசி|kadaisi", lower_msg, re.IGNORECASE):
+        return recommended_ids[-1]
     for pat, idx in ORDINAL_PATTERNS:
         if pat.search(lower_msg) and 0 <= idx < len(recommended_ids):
             return recommended_ids[idx]
+    for rj in recommended_jobs or []:
+        jid = rj.get("id")
+        company = str(rj.get("company") or "").strip().lower()
+        title = str(rj.get("title") or "").strip().lower()
+        if company and len(company) >= 3 and company in lower_msg:
+            return int(jid)
+        if title and len(title) >= 4 and title in lower_msg:
+            return int(jid)
     return None
 
 
@@ -352,7 +549,25 @@ class JobAgentOrchestrator:
         skipped_slots = set(next_context.get("skipped_slots") or [])
         asked_questions = list(next_context.get("asked_questions") or [])
         last_asked_slot = next_context.get("awaiting_slot")
+        awaiting_req_confirm = bool(next_context.get("awaiting_requirement_confirmation"))
+        active_language = next_context.get("active_language")
+        prev_pref_lang = next_context.get("prev_preferred_language")
+        lang_manually_selected = bool(next_context.get("language_manually_selected")) or (
+            preferred_language is not None
+            and prev_pref_lang is not None
+            and preferred_language.strip().lower() != str(prev_pref_lang).strip().lower()
+        )
+        if preferred_language:
+            next_context["prev_preferred_language"] = preferred_language
+        next_context["language_manually_selected"] = False
+        if lang_manually_selected and preferred_language:
+            pl = preferred_language.strip().lower()
+            if pl in {"ta", "tamil"}:
+                active_language = "Tamil"
+            elif pl in {"en", "english"}:
+                active_language = "English"
         recommended_ids = [int(x) for x in (next_context.get("recommended_job_ids") or [])]
+        recommended_jobs = list(next_context.get("recommended_jobs") or [])
 
         # 1. Deterministic Greeting / Chitchat gate BEFORE any job search
         explicit_chat = _detect_explicit_greeting_or_chitchat(lower_msg)
@@ -360,7 +575,11 @@ class JobAgentOrchestrator:
             from app.services.nlp_service import nlp_service
 
             nlp_lang = nlp_service.parse_query(message).get("language")
-            lang = _normalize_language(nlp_lang, preferred_language)
+            lang = (
+                active_language
+                if (lang_manually_selected and active_language in {"Tamil", "English"})
+                else _detect_message_language(message, nlp_lang, active_language, preferred_language)
+            )
             reply = (
                 _greeting_reply(lang)
                 if explicit_chat == "GREETING"
@@ -380,6 +599,9 @@ class JobAgentOrchestrator:
                 "pending_jobs": [],
                 "search_context": {
                     **next_context,
+                    "active_language": lang,
+                    "prev_preferred_language": preferred_language,
+                    "language_manually_selected": False,
                     "intent": explicit_chat,
                     "conversation_stage": "GREETING",
                 },
@@ -417,10 +639,16 @@ class JobAgentOrchestrator:
         else:
             llm_out = await qwen_service.understand_query(
                 text=message,
-                preferred_language=preferred_language,
+                preferred_language=active_language if lang_manually_selected else preferred_language,
             )
         intent = llm_out["intent"]
-        language = _normalize_language(llm_out["language"], preferred_language)
+        if lang_manually_selected and active_language in {"Tamil", "English"}:
+            language = active_language
+        else:
+            language = _detect_message_language(
+                message, llm_out.get("language"), active_language, preferred_language
+            )
+        next_context["active_language"] = language
         tool_name = llm_out["tool_call"]["name"]
         tool_args = dict(llm_out["tool_call"].get("arguments") or {})
         entities = dict(llm_out.get("entities") or {})
@@ -446,20 +674,35 @@ class JobAgentOrchestrator:
 
         lang_code = "ta" if language == "Tamil" else "en"
         is_yes = (
-            lower_msg in {"yes", "y", "ok", "sure", "confirm", "aam", "sari"}
+            lower_msg in {"yes", "y", "ok", "sure", "confirm", "correct", "yes correct", "aam", "sari"}
             or "ஆம்" in lower_msg
             or "சரி" in lower_msg
             or "உறுதி" in lower_msg
         )
         is_no = (
             lower_msg in {"no", "n", "cancel", "illa", "vendam"}
-            or "இல்லை" in lower_msg
-            or "வேண்டாம்" in lower_msg
+            or bool(_DENY_JOB_RE.search(lower_msg))
         )
 
-        # Resolve ordinal job reference ("first job" / "முதல் வேலை")
-        ordinal_job_id = _resolve_ordinal_job_id(lower_msg, recommended_ids)
+        # Resolve ordinal / company / title job reference from displayed recommendations
+        ordinal_job_id = _resolve_ordinal_job_id(lower_msg, recommended_ids, recommended_jobs)
+        semantic_intent = _classify_semantic_intent(
+            lower_msg=lower_msg,
+            last_asked_slot=last_asked_slot,
+            is_yes=is_yes,
+            is_no=is_no,
+            ordinal_job_id=ordinal_job_id,
+            pending_job_ids=pending_job_ids or [],
+            collected=collected,
+        )
+        next_context["semantic_intent"] = semantic_intent
         summary_prefix = ""
+        is_selection_turn = (
+            ordinal_job_id is not None
+            and bool(recommended_ids)
+            and "detail" not in lower_msg
+            and "விவரம்" not in lower_msg
+        )
 
         if confirm_apply and pending_job_ids:
             intent = "APPLICATION_SUBMISSION"
@@ -478,6 +721,14 @@ class JobAgentOrchestrator:
                 if language == "Tamil"
                 else "Okay, application cancelled."
             )
+        elif is_no and recommended_ids and not last_asked_slot:
+            intent = "DENY"
+            tool_name = "none"
+            llm_out["reply"] = (
+                "சரி, அந்த வேலையைத் தவிர்த்துவிட்டேன். வேறு வேலை பார்க்க வேண்டுமா அல்லது தேவைகளை மாற்ற வேண்டுமா?"
+                if language == "Tamil"
+                else "Okay, I've skipped that job. Would you like to see another job or update your preferences?"
+            )
         elif is_yes and pending_job_ids:
             intent = "APPLICATION_SUBMISSION"
             tool_name = "apply_to_jobs"
@@ -487,12 +738,61 @@ class JobAgentOrchestrator:
                 "confirmed": True,
                 "language": lang_code,
             }
-        elif "show more" in lower_msg or "more jobs" in lower_msg or "வேறு வேலை" in lower_msg or "இன்னும்" in lower_msg:
+        elif awaiting_req_confirm and is_yes:
+            intent = "JOB_SEARCH"
+            tool_name = "search_jobs"
+            summary_prefix = _build_requirement_summary(collected, language)
+            next_context["awaiting_requirement_confirmation"] = False
+            next_context["requirements_confirmed"] = True
+            next_context["conversation_stage"] = "JOB_RECOMMENDATION"
+            search_args = {
+                "job_role": collected.get("job_role"),
+                "location": None
+                if str(collected.get("location", "")).lower() == "anywhere"
+                else collected.get("location"),
+                "skills": collected.get("skills") or [],
+                "experience_years": collected.get("experience_years"),
+                "salary_expectation": collected.get("expected_salary")
+                if isinstance(collected.get("expected_salary"), int)
+                else None,
+                "job_type": None
+                if str(collected.get("job_type", "")).lower() == "any"
+                else collected.get("job_type"),
+                "driving_licence": collected.get("driving_licence"),
+                "offset": 0,
+                "limit": 5,
+            }
+            tool_args = {k: v for k, v in search_args.items() if v is not None}
+        elif _NEXT_JOB_RE.search(lower_msg):
             tool_name = "search_jobs"
             intent = "JOB_SEARCH"
+            target_city = _extract_target_city(lower_msg)
             prev_offset = int(next_context.get("offset", 0))
             prev_limit = int(next_context.get("limit", 5))
-            tool_args = {**collected, "offset": prev_offset + prev_limit, "limit": prev_limit}
+            if target_city and target_city != collected.get("location"):
+                collected["location"] = target_city
+                new_offset = 0
+            else:
+                new_offset = prev_offset + prev_limit
+            next_context["conversation_stage"] = "JOB_RECOMMENDATION"
+            search_args = {
+                "job_role": collected.get("job_role"),
+                "location": None
+                if str(collected.get("location", "")).lower() == "anywhere"
+                else collected.get("location"),
+                "skills": collected.get("skills") or [],
+                "experience_years": collected.get("experience_years"),
+                "salary_expectation": collected.get("expected_salary")
+                if isinstance(collected.get("expected_salary"), int)
+                else None,
+                "job_type": None
+                if str(collected.get("job_type", "")).lower() == "any"
+                else collected.get("job_type"),
+                "driving_licence": collected.get("driving_licence"),
+                "offset": new_offset,
+                "limit": prev_limit,
+            }
+            tool_args = {k: v for k, v in search_args.items() if v is not None}
         elif "job detail" in lower_msg or "details" in lower_msg or "விவரம்" in lower_msg:
             m = re.search(r"(\d+)", lower_msg)
             tool_name = "get_job_details"
@@ -503,10 +803,11 @@ class JobAgentOrchestrator:
                 tool_args = {"job_id": int(m.group(1))}
             else:
                 tool_args = {"title": entities.get("job_role") or message}
-        elif tool_name == "apply_to_jobs" or "apply" in lower_msg or "விண்ணப்ப" in lower_msg:
+        elif tool_name == "apply_to_jobs" or is_selection_turn or "apply" in lower_msg or "விண்ணப்ப" in lower_msg:
             intent = "APPLICATION_CONFIRMATION"
             tool_name = "apply_to_jobs"
             id_match = re.search(r"\bjob\s*#?\s*(\d+)\b", lower_msg)
+            wants_all = "all" in lower_msg or "அனைத்து" in lower_msg
             if ordinal_job_id is not None:
                 tool_args["job_ids"] = [ordinal_job_id]
                 tool_args["apply_all"] = False
@@ -518,6 +819,21 @@ class JobAgentOrchestrator:
                 tool_args["apply_all"] = False
             elif pending_job_ids and not tool_args.get("job_ids"):
                 tool_args["job_ids"] = pending_job_ids
+            elif len(recommended_ids) == 1 and not wants_all:
+                tool_args["job_ids"] = [recommended_ids[0]]
+                tool_args["apply_all"] = False
+            elif len(recommended_ids) > 1 and not wants_all:
+                # Ambiguous selection across multiple displayed jobs -> clarify instead of applying to all
+                tool_name = "none"
+                options_str = ", ".join(
+                    f"{i + 1}. {j.get('title')} ({j.get('company')})"
+                    for i, j in enumerate(recommended_jobs[:5])
+                )
+                llm_out["reply"] = (
+                    f"பரிந்துரைக்கப்பட்ட வேலைகளில் எதற்கு விண்ணப்பிக்க விரும்புகிறீர்கள்? ({options_str})"
+                    if language == "Tamil"
+                    else f"Which of the recommended jobs would you like to apply for? Please specify (e.g., 'first job' or 'second job'): {options_str}"
+                )
             tool_args["confirmed"] = bool(confirm_apply)
             tool_args["language"] = lang_code
         else:
@@ -546,12 +862,22 @@ class JobAgentOrchestrator:
                 }
             ):
                 intent = "JOB_SEARCH"
-                # 1. Merge extracted entities (overwriting changed preferences)
+                # 1. Merge extracted entities (overwriting changed preferences;
+                # never let spurious NER role tokens overwrite an existing role during a non-role slot answer)
+                canonical_roles = {canon for _, canon in ROLE_PHRASES}
                 for k in ("job_role", "location", "experience_years", "skills", "job_type"):
                     val = entities.get(k)
-                    if val not in (None, [], ""):
-                        collected[k] = val
-                        skipped_slots.discard(k)
+                    if val in (None, [], ""):
+                        continue
+                    if (
+                        k == "job_role"
+                        and collected.get("job_role")
+                        and last_asked_slot not in (None, "job_role")
+                        and val not in canonical_roles
+                    ):
+                        continue
+                    collected[k] = val
+                    skipped_slots.discard(k)
                 if entities.get("salary_expectation") not in (None, 0):
                     collected["expected_salary"] = entities["salary_expectation"]
                     skipped_slots.discard("expected_salary")
@@ -559,11 +885,15 @@ class JobAgentOrchestrator:
                 if "fresher" in lower_msg or "பிரஷர்" in lower_msg:
                     collected["job_type"] = "fresher"
                     collected["experience_years"] = 0
+                else:
+                    jt_direct = extract_job_type(message)
+                    if jt_direct:
+                        collected["job_type"] = jt_direct
+                        skipped_slots.discard("job_type")
 
-                for alias, canonical in CITY_ALIASES.items():
-                    if alias in lower_msg:
-                        collected["location"] = canonical
-                        break
+                target_city = _extract_target_city(lower_msg)
+                if target_city:
+                    collected["location"] = target_city
                 for lic in ("lmv", "hmv", "mcwg"):
                     if re.search(rf"\b{lic}\b", lower_msg):
                         collected["driving_licence"] = lic.upper()
@@ -601,6 +931,10 @@ class JobAgentOrchestrator:
                         k for k in DISCOVERY_SLOTS if collected.get(k) not in (None, [], "")
                     ]
                     next_context = {
+                        "active_language": language,
+                        "prev_preferred_language": preferred_language,
+                        "language_manually_selected": False,
+                        "semantic_intent": semantic_intent,
                         "intent": "JOB_SEARCH",
                         "conversation_stage": "JOB_REQUIREMENT_COLLECTION",
                         "collected": collected,
@@ -609,6 +943,7 @@ class JobAgentOrchestrator:
                         "skipped_slots": sorted(skipped_slots),
                         "asked_questions": asked_questions,
                         "awaiting_slot": next_slot,
+                        "awaiting_requirement_confirmation": False,
                         "recommended_job_ids": recommended_ids,
                         "offset": 0,
                         "limit": 5,
@@ -622,12 +957,43 @@ class JobAgentOrchestrator:
                         )
                     else:
                         llm_out["reply"] = _slot_question(next_slot, language, collected)
+                elif (
+                    asked_questions
+                    and not next_context.get("requirements_confirmed")
+                    and not awaiting_req_confirm
+                    and not force_search_now
+                ):
+                    tool_name = "none"
+                    answered_fields = [
+                        k for k in DISCOVERY_SLOTS if collected.get(k) not in (None, [], "")
+                    ]
+                    next_context = {
+                        "active_language": language,
+                        "prev_preferred_language": preferred_language,
+                        "language_manually_selected": False,
+                        "semantic_intent": semantic_intent,
+                        "intent": "JOB_SEARCH",
+                        "conversation_stage": "REQUIREMENT_CONFIRMATION",
+                        "collected": collected,
+                        "answered_fields": answered_fields,
+                        "pending_question": None,
+                        "skipped_slots": sorted(skipped_slots),
+                        "asked_questions": asked_questions,
+                        "awaiting_slot": None,
+                        "awaiting_requirement_confirmation": True,
+                        "recommended_job_ids": recommended_ids,
+                        "offset": 0,
+                        "limit": 5,
+                    }
+                    llm_out["reply"] = _build_confirmation_prompt(collected, language)
                 else:
                     tool_name = "search_jobs"
                     summary_prefix = _build_requirement_summary(collected, language)
                     next_context["intent"] = "JOB_SEARCH"
                     next_context["conversation_stage"] = "JOB_RECOMMENDATION"
                     next_context["awaiting_slot"] = None
+                    next_context["awaiting_requirement_confirmation"] = False
+                    next_context["requirements_confirmed"] = True
                     next_context["collected"] = collected
                     next_context["skipped_slots"] = sorted(skipped_slots)
                     next_context["asked_questions"] = asked_questions
@@ -663,11 +1029,21 @@ class JobAgentOrchestrator:
             if tool_name == "search_jobs":
                 tool_result = tools.search_jobs(tool_args)
                 recommended_ids = [j["id"] for j in tool_result.get("jobs", [])]
+                recommended_jobs = [
+                    {
+                        "id": j["id"],
+                        "title": j.get("title"),
+                        "company": j.get("company"),
+                        "city": j.get("city"),
+                    }
+                    for j in tool_result.get("jobs", [])
+                ]
                 next_context.update(
                     {
                         "collected": collected or tool_result.get("filters", {}),
                         "criteria": tool_result.get("filters", {}),
                         "recommended_job_ids": recommended_ids,
+                        "recommended_jobs": recommended_jobs,
                         "offset": tool_result.get("offset", 0),
                         "limit": tool_result.get("limit", 5),
                     }
@@ -675,7 +1051,17 @@ class JobAgentOrchestrator:
             elif tool_name == "match_jobs":
                 tool_result = tools.match_jobs(tool_args)
                 recommended_ids = [j["id"] for j in tool_result.get("jobs", [])]
+                recommended_jobs = [
+                    {
+                        "id": j["id"],
+                        "title": j.get("title"),
+                        "company": j.get("company"),
+                        "city": j.get("city"),
+                    }
+                    for j in tool_result.get("jobs", [])
+                ]
                 next_context["recommended_job_ids"] = recommended_ids
+                next_context["recommended_jobs"] = recommended_jobs
             elif tool_name == "get_job_details":
                 tool_result = tools.get_job_details(tool_args)
             elif tool_name == "apply_to_jobs":
@@ -755,6 +1141,13 @@ class JobAgentOrchestrator:
     ) -> str:
         if requires_conf:
             pjobs = tool_result.get("pending_jobs", [])
+            if len(pjobs) == 1:
+                j = pjobs[0]
+                if language == "Tamil":
+                    return f"{j['title']} - {j['company']} ({j['city']}) வேலைக்கு விண்ணப்பிக்க விரும்புகிறீர்களா? உறுதிப்படுத்தவும்."
+                if language == "Tanglish":
+                    return f"{j['title']} - {j['company']} ({j['city']}): Indha job-ku apply pannalama? Confirm panna 'Yes' sollunga."
+                return f"Sure! You're applying for the {j['title']} position at {j['company']} ({j['city']}). Shall I proceed?"
             summary = "; ".join(
                 f"{j['title']} - {j['company']} ({j['city']})" for j in pjobs
             )
@@ -766,18 +1159,39 @@ class JobAgentOrchestrator:
 
         if tool_name in ("search_jobs", "match_jobs"):
             count = tool_result.get("count", 0)
+            req_loc = tool_result.get("requested_location")
+            exact_loc_count = tool_result.get("exact_location_count", count)
+            req_sal = tool_result.get("requested_salary")
+            exact_sal_count = tool_result.get("exact_salary_count", count)
+            notes: list[str] = []
+
             if count == 0:
                 body = (
-                    "தற்போது உங்களுக்கு பொருத்தமான வேலைகள் கிடைக்கவில்லை. வேறு இடத்தில் தேட விரும்புகிறீர்களா?"
+                    "தற்போது உங்கள் தேவைகளுக்குப் பொருத்தமான வேலைகள் எதுவும் கிடைக்கவில்லை. வேறு வேலை வகை அல்லது இடத்தில் தேட விரும்புகிறீர்களா?"
                     if language == "Tamil"
-                    else "I couldn't find matching jobs right now. Would you like to try another location?"
+                    else "No matching jobs are currently available for those exact requirements. Would you like to try another role or location?"
                 )
-            elif language == "Tamil":
-                body = "உங்களுக்காக சில பொருத்தமான வேலைகளைக் கண்டுபிடித்துள்ளேன். இதில் எந்த வேலைக்கு விண்ணப்பிக்க விரும்புகிறீர்கள்? அல்லது வேறு வேலைகளைப் பார்க்க விரும்புகிறீர்களா?"
-            elif language == "Tanglish":
-                body = f"Ungalukku {count} suitable jobs kidaichirukku. Ethukku apply pannanum?"
             else:
-                body = "I've found some suitable job opportunities for you. Which job would you like to apply for? Or would you like to explore other jobs?"
+                if req_loc and exact_loc_count == 0:
+                    notes.append(
+                        f"குறிப்பு: {req_loc} பகுதியில் நேரடி வேலைகள் இல்லை; அருகிலுள்ள/பிற நகர வேலைகள் கீழே காட்டப்பட்டுள்ளன."
+                        if language == "Tamil"
+                        else f"Note: No exact matches were found in {req_loc}. Showing available options in other cities below."
+                    )
+                if req_sal and exact_sal_count == 0:
+                    notes.append(
+                        f"குறிப்பு: ₹{req_sal:,}/மாதம் சம்பளத்திற்கு நேரடி வேலைகள் இல்லாததால், குறைந்த சம்பள வாய்ப்புகள் தனியாகக் காட்டப்பட்டுள்ளன."
+                        if language == "Tamil"
+                        else f"Note: No jobs met your ₹{req_sal:,}/month expectation; lower-paying options are shown below."
+                    )
+                if language == "Tamil":
+                    body = "உங்களுக்காக பொருத்தமான வேலைகளைக் கண்டுபிடித்துள்ளேன். இதில் எந்த வேலைக்கு விண்ணப்பிக்க விரும்புகிறீர்கள்?"
+                elif language == "Tanglish":
+                    body = f"Ungalukku {count} suitable jobs kidaichirukku. Ethukku apply pannanum?"
+                else:
+                    body = f"I've found {count} matching job option(s) for you. Which job would you like to apply for?"
+                if notes:
+                    body = "\n".join(notes) + "\n\n" + body
             return f"{summary_prefix}\n\n{body}" if summary_prefix else body
 
         if tool_name == "get_job_details":

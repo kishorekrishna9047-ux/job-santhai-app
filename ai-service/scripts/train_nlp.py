@@ -84,6 +84,13 @@ SKILL_ALIASES: dict[str, str] = {
     "cooking": "Cooking",
     "சமையல்": "Cooking",
     "samayal": "Cooking",
+    "electrician": "Electrical",
+    "எலக்ட்ரீஷியன்": "Electrical",
+    "electrical": "Electrical",
+    "plumber": "Plumbing",
+    "mechanic": "Mechanic",
+    "carpenter": "Carpentry",
+    "welder": "Welding",
 }
 
 ROLE_PHRASES: list[tuple[str, str]] = [
@@ -114,14 +121,47 @@ ROLE_PHRASES: list[tuple[str, str]] = [
     ("cook", "Cook"),
     ("சமையல்", "Cook"),
     ("samayal", "Cook"),
+    ("electrician", "Electrician"),
+    ("எலக்ட்ரீஷியன்", "Electrician"),
+    ("plumber", "Plumber"),
+    ("பிளம்பர்", "Plumber"),
+    ("mechanic", "Mechanic"),
+    ("மெக்கானிக்", "Mechanic"),
+    ("carpenter", "Carpenter"),
+    ("welder", "Welder"),
+    ("delivery", "Delivery"),
+    ("டெலிவரி", "Delivery"),
+    ("security", "Security Guard"),
+    ("nurse", "Nurse"),
+    ("staff nurse", "Nurse"),
+    ("pharmacist", "Pharmacist"),
+    ("lab technician", "Lab Technician"),
+    ("cnc operator", "CNC Operator"),
+    ("quality inspector", "Quality Control Inspector"),
+    ("production supervisor", "Production Supervisor"),
+    ("warehouse executive", "Warehouse Executive"),
+    ("forklift operator", "Forklift Operator"),
+    ("fleet coordinator", "Fleet Coordinator"),
+    ("chef", "Cook"),
+    ("restaurant captain", "Restaurant Captain"),
+    ("housekeeping", "Housekeeping Supervisor"),
+    ("retail associate", "Retail Store Associate"),
+    ("teacher", "Teacher"),
+    ("tailor", "Tailor"),
+    ("cashier", "Cashier"),
+    ("receptionist", "Receptionist"),
 ]
 
 JOB_TYPE_ALIASES: dict[str, str] = {
     "full-time": "full-time",
+    "full time": "full-time",
     "fulltime": "full-time",
+    "முழு நேரம்": "full-time",
     "முழு": "full-time",
     "part-time": "part-time",
+    "part time": "part-time",
     "parttime": "part-time",
+    "பகுதி நேரம்": "part-time",
     "பகுதி": "part-time",
     "internship": "internship",
     "intern": "internship",
@@ -129,6 +169,39 @@ JOB_TYPE_ALIASES: dict[str, str] = {
     "fresher": "fresher",
     "பிரஷர்": "fresher",
 }
+
+_JOB_TYPE_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (
+        re.compile(
+            r"\bfull[\s\-_]*time\b|\bfull[\s\-_]*ah\b|\bpermanent\b|முழு\s*நேர|முழு",
+            re.IGNORECASE,
+        ),
+        "full-time",
+    ),
+    (
+        re.compile(
+            r"\bpart[\s\-_]*time\b|\bpart[\s\-_]*ah\b|பகுதி\s*நேர|பகுதி",
+            re.IGNORECASE,
+        ),
+        "part-time",
+    ),
+    (re.compile(r"\bintern(?:ship)?\b|இன்டர்ன்ஷிப்", re.IGNORECASE), "internship"),
+    (re.compile(r"\bfresher\b|பிரஷர்", re.IGNORECASE), "fresher"),
+]
+
+
+def extract_job_type(text: str) -> str | None:
+    """Extract normalized job_type; picks latest mention to handle 'X to Y' corrections."""
+    if not text:
+        return None
+    best_pos = -1
+    best_val: str | None = None
+    for pat, canonical in _JOB_TYPE_PATTERNS:
+        for m in pat.finditer(text):
+            if m.start() >= best_pos:
+                best_pos = m.start()
+                best_val = canonical
+    return best_val
 
 TOKEN_PATTERN = re.compile(r"[\w\u0B80-\u0BFF]+(?:-[\w\u0B80-\u0BFF]+)?", re.UNICODE)
 

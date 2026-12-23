@@ -37,6 +37,8 @@ class VoiceService {
   bool _ttsInitialized = false;
   bool _speechInitialized = false;
   bool _ttsEnabled = true;
+  bool _isSpeaking = false;
+  String? _lastSpokenText;
   bool _isRecording = false;
   bool _usingLiveStt = false;
   int _speechGeneration = 0;
@@ -49,6 +51,8 @@ class VoiceService {
   static final RegExp _latinCharRegex = RegExp(r'[A-Za-z]');
 
   bool get ttsEnabled => _ttsEnabled;
+  bool get isSpeaking => _isSpeaking;
+  String? get currentSpeakingText => _isSpeaking ? _lastSpokenText : null;
   bool get isListening => _isRecording;
   bool get usingLiveStt => _usingLiveStt;
   List<InputDevice> get inputDevices => List.unmodifiable(_inputDevices);
@@ -200,40 +204,63 @@ class VoiceService {
     } catch (_) {}
   }
 
+  /// Toggles playback for a specific message: stops if already playing it,
+  /// otherwise stops any other speech and plays this message.
+  Future<bool> toggleSpeak(String text, String language) async {
+    final cleaned = text.trim();
+    if (cleaned.isEmpty) return false;
+    if (_isSpeaking && _lastSpokenText == cleaned) {
+      await stopSpeaking();
+      return false;
+    }
+    await speak(cleaned, language);
+    return true;
+  }
+
   /// Fast sentence-level TTS: starts playing sentence 1 immediately while
   /// prefetching sentence 2 in parallel, with caching and safe fallback.
   Future<void> speak(String text, String language) async {
-    if (!_ttsEnabled || text.trim().isEmpty) return;
+    final cleaned = text.trim();
+    if (!_ttsEnabled || cleaned.isEmpty) return;
 
     final gen = ++_speechGeneration;
+    _isSpeaking = true;
+    _lastSpokenText = cleaned;
     await stopSpeakingInternal();
 
-    final sentences = _splitIntoSentences(text);
+    final sentences = _splitIntoSentences(cleaned);
 
-    if (kIsWeb) {
-      Future<Uint8List?> nextAudioFuture = _fetchTtsAudio(sentences[0], language);
-      for (var i = 0; i < sentences.length; i++) {
-        if (gen != _speechGeneration || !_ttsEnabled) return;
-        final currentBytes = await nextAudioFuture;
-        // Prefetch next sentence in parallel while current sentence plays
-        if (i + 1 < sentences.length) {
-          nextAudioFuture = _fetchTtsAudio(sentences[i + 1], language);
-        }
-        if (gen != _speechGeneration || !_ttsEnabled) return;
+    try {
+      if (kIsWeb) {
+        Future<Uint8List?> nextAudioFuture =
+            _fetchTtsAudio(sentences[0], language);
+        for (var i = 0; i < sentences.length; i++) {
+          if (gen != _speechGeneration || !_ttsEnabled) return;
+          final currentBytes = await nextAudioFuture;
+          // Prefetch next sentence in parallel while current sentence plays
+          if (i + 1 < sentences.length) {
+            nextAudioFuture = _fetchTtsAudio(sentences[i + 1], language);
+          }
+          if (gen != _speechGeneration || !_ttsEnabled) return;
 
-        if (currentBytes != null && currentBytes.isNotEmpty) {
-          final played = await playAudioBytes(currentBytes, 'audio/mpeg');
-          if (played) continue;
+          if (currentBytes != null && currentBytes.isNotEmpty) {
+            final played = await playAudioBytes(currentBytes, 'audio/mpeg');
+            if (played) continue;
+          }
+          // Fallback for this sentence only if backend TTS failed before playback
+          await _speakViaDeviceTts(sentences[i], language, gen);
         }
-        // Fallback for this sentence if backend TTS failed
-        await _speakViaDeviceTts(sentences[i], language, gen);
+        return;
       }
-      return;
-    }
 
-    for (final s in sentences) {
-      if (gen != _speechGeneration || !_ttsEnabled) break;
-      await _speakViaDeviceTts(s, language, gen);
+      for (final s in sentences) {
+        if (gen != _speechGeneration || !_ttsEnabled) break;
+        await _speakViaDeviceTts(s, language, gen);
+      }
+    } finally {
+      if (gen == _speechGeneration) {
+        _isSpeaking = false;
+      }
     }
   }
 
@@ -277,6 +304,8 @@ class VoiceService {
 
   Future<void> stopSpeaking() async {
     _speechGeneration++;
+    _isSpeaking = false;
+    _lastSpokenText = null;
     await stopSpeakingInternal();
   }
 

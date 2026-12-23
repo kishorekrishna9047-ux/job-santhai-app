@@ -141,6 +141,7 @@ class JobAgentTools:
             experience_years=args.experience_years,
             salary_expectation=args.salary_expectation,
             job_type=args.job_type,
+            driving_licence=args.driving_licence,
         )
         result = search_and_rank_jobs(
             db=self.db,
@@ -181,6 +182,7 @@ class JobAgentTools:
             experience_years=exp_years,
             salary_expectation=profile.expected_salary,
             job_type=profile.shift,
+            strict_role=False,
         )
         result = search_and_rank_jobs(
             db=self.db,
@@ -310,7 +312,7 @@ class JobAgentTools:
             if exists:
                 skipped_ids.append(jid)
                 continue
-            self.db.add(Application(user_id=self.user_id, job_id=jid, status="APPLIED"))
+            self.db.add(Application(user_id=self.user_id, job_id=jid, status="PENDING"))
             applied_ids.append(jid)
 
         self.db.commit()

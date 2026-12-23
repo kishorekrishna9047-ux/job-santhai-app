@@ -142,7 +142,8 @@ def test_profile_match_endpoint():
         res = client.get("/api/ai/jobs/match/1")
         assert res.status_code == 200
         data = res.json()
-        assert data["count"] == 5
+        assert data["count"] == 4
+        assert all(j["city"] == "Trichy" for j in data["jobs"])
         assert data["jobs"][0]["match_score"] >= data["jobs"][1]["match_score"]
     finally:
         app.dependency_overrides.clear()
